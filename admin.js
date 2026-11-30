@@ -133,7 +133,7 @@
   /* ====================== 本地状态 ====================== */
 
   function emptyState() {
-    return { version: 1, updatedAt: 0, questions: {} };
+    return { version: 2, updatedAt: 0, questions: {}, bookmarks: {} };
   }
 
   function loadState() {
@@ -149,7 +149,15 @@
       if (!data || typeof data !== 'object' || !data.questions || typeof data.questions !== 'object') {
         return emptyState();
       }
-      return { version: 1, updatedAt: Number(data.updatedAt) || 0, questions: data.questions };
+      return {
+        version: 2,
+        updatedAt: Number(data.updatedAt) || 0,
+        questions: data.questions,
+        bookmarks:
+          data.bookmarks && typeof data.bookmarks === 'object' && !Array.isArray(data.bookmarks)
+            ? data.bookmarks
+            : {},
+      };
     } catch (err) {
       return emptyState();
     }
@@ -701,17 +709,19 @@
     const label = isAll ? '全部学习进度' : '当前筛选结果的 ' + ids.length + ' 道题';
 
     if (!window.confirm('确定要重置' + label + '吗？此操作不可撤销。')) return;
-    if (!window.confirm('再次确认：重置后这些题目的阶段、错题队列与已掌握标记都会清空。继续？')) return;
+    if (!window.confirm('再次确认：重置后这些题目的阶段、错题队列与已掌握标记都会清空；收藏会保留。继续？')) return;
 
     app.state = loadState();
 
     if (isAll) {
-      try {
-        window.localStorage.removeItem(STORAGE_KEY);
-      } catch (err) {
-        // 存储不可用时直接置空内存状态
-      }
+      // 收藏是用户手动挑的题，重置进度时保留
+      const bookmarks = app.state.bookmarks || {};
       app.state = emptyState();
+      app.state.bookmarks = bookmarks;
+      if (!saveState()) {
+        setStatus(els.resetStatus, '保存失败：浏览器存储不可用。', true);
+        return;
+      }
     } else {
       ids.forEach(function (id) {
         delete app.state.questions[id];

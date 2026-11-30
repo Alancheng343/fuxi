@@ -11,6 +11,7 @@
   const MAX_STAGE = 5;
   const MASTER_STREAK = 3;
   const REVIEW_TARGET = 3; // 当天错题至少复习 3 遍
+  const MAX_BOOKMARKS = 2000; // 收藏上限，防止 localStorage 写爆
   const DAY_MS = 24 * 60 * 60 * 1000;
   const NEW_TIERS = [[30, 0], [20, 3], [10, 6], [5, 10], [0, 15]]; // 到期题多 → 新题少
   const QUESTION_TYPES = ['选择题', '填空题', '判断题', '简答题', '名词解释', '计算题', '其他'];
@@ -195,7 +196,23 @@
   /* ====================== 记忆状态（localStorage） ====================== */
 
   function emptyState() {
-    return { version: 1, updatedAt: 0, questions: {} };
+    return { version: 2, updatedAt: 0, questions: {}, bookmarks: {} };
+  }
+
+  function isValidId(id) {
+    return typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id);
+  }
+
+  // 收藏表：{ 题目 id: 收藏时间戳 }，旧版本没有这个字段时自动补空表
+  function sanitizeBookmarks(input) {
+    const out = {};
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return out;
+    Object.keys(input).forEach(function (id) {
+      if (!isValidId(id)) return;
+      const at = Number(input[id]);
+      out[id] = at > 0 ? at : Date.now();
+    });
+    return out;
   }
 
   function loadState() {
@@ -211,7 +228,12 @@
       if (!data || typeof data !== 'object' || !data.questions || typeof data.questions !== 'object') {
         return emptyState();
       }
-      return { version: 1, updatedAt: Number(data.updatedAt) || 0, questions: data.questions };
+      return {
+        version: 2,
+        updatedAt: Number(data.updatedAt) || 0,
+        questions: data.questions,
+        bookmarks: sanitizeBookmarks(data.bookmarks),
+      };
     } catch (err) {
       return emptyState();
     }
@@ -233,6 +255,21 @@
     return item && typeof item === 'object' ? item : null;
   }
 
+  function normalizeRecord(item) {
+    item.stage = Math.max(0, Math.min(MAX_STAGE, Number(item.stage) || 0));
+    item.correctStreak = Math.max(0, Number(item.correctStreak) || 0);
+    item.wrongCount = Math.max(0, Number(item.wrongCount) || 0);
+    item.correctCount = Math.max(0, Number(item.correctCount) || 0);
+    item.attempts = Math.max(0, Number(item.attempts) || 0);
+    item.nextReviewAt = Number(item.nextReviewAt) || 0;
+    item.inWrongQueue = !!item.inWrongQueue;
+    item.mastered = !!item.mastered;
+    item.reviewDate = typeof item.reviewDate === 'string' ? item.reviewDate : '';
+    item.reviewsToday = Math.max(0, Number(item.reviewsToday) || 0);
+    item.lastResult = item.lastResult === 'correct' || item.lastResult === 'wrong' ? item.lastResult : null;
+    return item;
+  }
+
   function ensureQState(id, now) {
     let item = readQState(id);
     if (!item) {
@@ -251,18 +288,81 @@
       };
       state.questions[id] = item;
     }
-    item.stage = Math.max(0, Math.min(MAX_STAGE, Number(item.stage) || 0));
-    item.correctStreak = Math.max(0, Number(item.correctStreak) || 0);
-    item.wrongCount = Math.max(0, Number(item.wrongCount) || 0);
-    item.correctCount = Math.max(0, Number(item.correctCount) || 0);
-    item.attempts = Math.max(0, Number(item.attempts) || 0);
-    item.nextReviewAt = Number(item.nextReviewAt) || 0;
-    item.inWrongQueue = !!item.inWrongQueue;
-    item.mastered = !!item.mastered;
-    item.reviewDate = typeof item.reviewDate === 'string' ? item.reviewDate : '';
-    item.reviewsToday = Math.max(0, Number(item.reviewsToday) || 0);
-    item.lastResult = item.lastResult === 'correct' || item.lastResult === 'wrong' ? item.lastResult : null;
-    return item;
+    return normalizeRecord(item);
+  }
+
+  // 导入用：把外部（备份文件）里的记录整理成和本机一致的字段
+  function sanitizeRecord(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    return normalizeRecord({
+      stage: Number(raw.stage) || 0,
+      nextReviewAt: Number(raw.nextReviewAt) || 0,
+      correctStreak: Number(raw.correctStreak) || 0,
+      wrongCount: Number(raw.wrongCount) || 0,
+      lastResult: raw.lastResult,
+      inWrongQueue: !!raw.inWrongQueue,
+      mastered: !!raw.mastered,
+      correctCount: Number(raw.correctCount) || 0,
+      attempts: Number(raw.attempts) || 0,
+      lastAnsweredAt: Number(raw.lastAnsweredAt) || 0,
+      firstSeenAt: Number(raw.firstSeenAt) || 0,
+      reviewDate: typeof raw.reviewDate === 'string' ? raw.reviewDate : '',
+      reviewsToday: Number(raw.reviewsToday) || 0,
+    });
+  }
+
+  /* ---------- 收藏 ---------- */
+
+  function bookmarkCount() {
+    return Object.keys(state.bookmarks).length;
+  }
+
+  function isBookmarked(id) {
+    return !!state.bookmarks[id];
+  }
+
+  // 返回 'on' / 'off' / ''（没变）
+  function toggleBookmark(id) {
+    if (!isValidId(id)) return '';
+    if (state.bookmarks[id]) {
+      delete state.bookmarks[id];
+      saveState();
+      return 'off';
+    }
+    if (bookmarkCount() >= MAX_BOOKMARKS) {
+      showToast('收藏已达上限 ' + MAX_BOOKMARKS + ' 道');
+      return '';
+    }
+    state.bookmarks[id] = Date.now();
+    saveState();
+    return 'on';
+  }
+
+  function starButton(id, extraClass) {
+    const on = isBookmarked(id);
+    return (
+      '<button class="star-btn' + (on ? ' is-on' : '') + (extraClass ? ' ' + extraClass : '') + '"' +
+        ' type="button" data-action="fav" data-id="' + esc(id) + '"' +
+        ' aria-pressed="' + (on ? 'true' : 'false') + '"' +
+        ' aria-label="' + (on ? '取消收藏' : '收藏这道题') + '"' +
+        ' title="' + (on ? '取消收藏' : '收藏') + '">' +
+        (on ? '★' : '☆') +
+      '</button>'
+    );
+  }
+
+  function syncStarButtons(id) {
+    const nodes = document.querySelectorAll('[data-action="fav"]');
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i];
+      if (node.getAttribute('data-id') !== id) continue;
+      const on = isBookmarked(id);
+      node.classList.toggle('is-on', on);
+      node.textContent = on ? '★' : '☆';
+      node.setAttribute('aria-pressed', on ? 'true' : 'false');
+      node.setAttribute('aria-label', on ? '取消收藏' : '收藏这道题');
+      node.setAttribute('title', on ? '取消收藏' : '收藏');
+    }
   }
 
   // 返回 true 表示本次作答完成了这道错题的当日复习；false 表示还需继续复习
@@ -270,7 +370,7 @@
     ensureReviewDay(item, now);
     if (!manual) item.attempts += 1;
     item.correctCount += 1;
-    if (manual && item.wrongCount > 0) item.wrongCount -= 1;
+    // 手动改判只清队列，保留错题历史（否则「累计错 N 次」会被改写）
     item.lastResult = 'correct';
     item.lastAnsweredAt = now;
     if (!item.firstSeenAt) item.firstSeenAt = now;
@@ -601,10 +701,13 @@
     if (parts[0] === 'quiz' && parts[1] === 'all') return { name: 'quiz', all: true };
     if (parts[0] === 'quiz' && parts[1] === 'wrong') return { name: 'quiz', wrong: 'today' };
     if (parts[0] === 'quiz' && parts[1] === 'wrong-all') return { name: 'quiz', wrong: 'all' };
+    if (parts[0] === 'quiz' && parts[1] === 'fav') return { name: 'quiz', fav: true };
     if (parts[0] === 'quiz' && parts[1]) {
       return { name: 'quiz', sid: decodeURIComponent(parts[1]) };
     }
     if (parts[0] === 'wrong') return { name: 'wrong', tab: parts[1] || 'all' };
+    if (parts[0] === 'favorites') return { name: 'favorites' };
+    if (parts[0] === 'backup') return { name: 'backup' };
     if (parts[0] === 'stats') return { name: 'stats' };
     return { name: 'notfound' };
   }
@@ -626,6 +729,10 @@
         await openQuiz(target, token);
       } else if (target.name === 'wrong') {
         await renderWrongBook(target.tab, token);
+      } else if (target.name === 'favorites') {
+        await renderFavorites(token);
+      } else if (target.name === 'backup') {
+        renderBackup();
       } else if (target.name === 'stats') {
         await renderStats(token);
       } else {
@@ -680,6 +787,7 @@
       return sum + (Number(subject.questionCount) || 0);
     }, 0);
     const wrongCount = wrongQueueCount();
+    const favCount = bookmarkCount();
 
     viewEl.innerHTML =
       '<header class="page-head">' +
@@ -690,8 +798,8 @@
         '</div>' +
         '<div class="head-actions">' +
           '<a class="btn btn-ghost btn-sm" href="#/wrong">错题本' + (wrongCount ? '（' + wrongCount + '）' : '') + '</a>' +
+          '<a class="btn btn-ghost btn-sm" href="#/favorites">收藏夹' + (favCount ? '（' + favCount + '）' : '') + '</a>' +
           '<a class="btn btn-ghost btn-sm" href="#/stats">学习统计</a>' +
-          '<a class="btn btn-ghost btn-sm" href="admin.html">题库管理</a>' +
         '</div>' +
       '</header>' +
       '<section class="cta">' +
@@ -699,7 +807,8 @@
         '<p class="muted small center">点击后才并行加载全部科目题库</p>' +
       '</section>' +
       '<section class="subject-grid">' + index.subjects.map(subjectCard).join('') + '</section>' +
-      '<footer class="page-foot muted small">题目来自 data/ 目录；学习进度只写入 localStorage，不会上传。</footer>';
+      '<footer class="page-foot muted small">题目来自 data/ 目录；学习进度只写入 localStorage，不会上传。' +
+        ' <a href="admin.html">题库管理</a></footer>';
   }
 
   /* ====================== 章节列表 ====================== */
@@ -829,7 +938,7 @@
     let backHref = '#/';
     let warnings = [];
 
-    if (target.wrong) {
+    if (target.wrong || target.fav) {
       const results = await Promise.allSettled(
         index.subjects.map(function (subject) {
           return loadSubject(subject);
@@ -849,33 +958,48 @@
       });
       if (!loaded) throw new Error('全部科目题库都加载失败，请检查 data/ 目录。');
 
-      items = items.filter(function (item) {
-        const record = readQState(item.q.id);
-        if (!record || !Number(record.wrongCount)) return false;
-        return target.wrong === 'today' ? !!record.inWrongQueue : true;
-      });
+      if (target.fav) {
+        items = items.filter(function (item) {
+          return isBookmarked(item.q.id);
+        });
+        if (!items.length) {
+          renderMessage('收藏夹', '还没有收藏的题。做题时点题目右上角的 ☆ 就能收藏。');
+          return;
+        }
+        items.sort(function (a, b) {
+          return (state.bookmarks[b.q.id] || 0) - (state.bookmarks[a.q.id] || 0);
+        });
+        title = '收藏夹 · 重点题';
+        backHref = '#/favorites';
+      } else {
+        items = items.filter(function (item) {
+          const record = readQState(item.q.id);
+          if (!record || !Number(record.wrongCount)) return false;
+          return target.wrong === 'today' ? !!record.inWrongQueue : true;
+        });
 
-      if (!items.length) {
-        renderMessage(
-          '错题本',
-          target.wrong === 'today' ? '今天没有待复习的错题，先去刷题吧。' : '还没有错题记录，继续刷题吧。'
-        );
-        return;
+        if (!items.length) {
+          renderMessage(
+            '错题本',
+            target.wrong === 'today' ? '今天没有待复习的错题，先去刷题吧。' : '还没有错题记录，继续刷题吧。'
+          );
+          return;
+        }
+
+        items.sort(function (a, b) {
+          const ra = readQState(a.q.id) || {};
+          const rb = readQState(b.q.id) || {};
+          const qa = ra.inWrongQueue ? 1 : 0;
+          const qb = rb.inWrongQueue ? 1 : 0;
+          if (qa !== qb) return qb - qa;
+          const wa = Number(ra.wrongCount) || 0;
+          const wb = Number(rb.wrongCount) || 0;
+          if (wa !== wb) return wb - wa;
+          return String(a.q.id).localeCompare(String(b.q.id));
+        });
+        title = target.wrong === 'today' ? '错题本 · 今日待复习' : '错题本 · 全部错题';
+        backHref = '#/wrong';
       }
-
-      items.sort(function (a, b) {
-        const ra = readQState(a.q.id) || {};
-        const rb = readQState(b.q.id) || {};
-        const qa = ra.inWrongQueue ? 1 : 0;
-        const qb = rb.inWrongQueue ? 1 : 0;
-        if (qa !== qb) return qb - qa;
-        const wa = Number(ra.wrongCount) || 0;
-        const wb = Number(rb.wrongCount) || 0;
-        if (wa !== wb) return wb - wa;
-        return String(a.q.id).localeCompare(String(b.q.id));
-      });
-      title = target.wrong === 'today' ? '错题本 · 今日待复习' : '错题本 · 全部错题';
-      backHref = '#/wrong';
     } else if (target.all) {
       const results = await Promise.allSettled(
         index.subjects.map(function (subject) {
@@ -923,16 +1047,18 @@
     if (!items.length) throw new Error('这个范围里没有题目，请检查题库文件。');
 
     let built;
-    if (target.wrong) {
+    if (target.wrong || target.fav) {
       built = {
         ids: items.map(function (item) {
           return item.q.id;
         }),
         dueCount: 0,
-        wrongCount: items.filter(function (item) {
-          const record = readQState(item.q.id);
-          return !!(record && record.inWrongQueue);
-        }).length,
+        wrongCount: target.wrong
+          ? items.filter(function (item) {
+              const record = readQState(item.q.id);
+              return !!(record && record.inWrongQueue);
+            }).length
+          : 0,
         newPicked: 0,
         newLimit: 0,
         freshCount: 0,
@@ -948,6 +1074,7 @@
       answered: 0,
       correct: 0,
       wrongIds: new Set(),
+      wrongLog: new Map(),
       judged: null,
       parsed: null,
       choice: null,
@@ -1030,6 +1157,7 @@
         '<span class="badge">' + esc(item.subjectName) + '</span>' +
         '<span class="badge">' + esc(item.chapterName) + '</span>' +
         reviewBadge +
+        starButton(item.q.id) +
       '</div>';
 
     let body;
@@ -1088,10 +1216,14 @@
       ? item.q.explanation.trim()
       : '正确答案是：' + answer;
     const reviewsDone = effectiveReviews(record);
-    const completedToday = judged.wasInWrongQueue && !record.inWrongQueue && !judged.manual;
+    const completedToday = judged.wasInWrongQueue && !record.inWrongQueue && !judged.manual && !judged.guessed;
     let hint;
     if (judged.manual) {
       hint = '已按你的判断记为正确，移出今日错题队列';
+    } else if (judged.guessed) {
+      hint = judged.wasInWrongQueue
+        ? '已按「蒙的」记为答错，今日错题复习进度 ' + reviewsDone + '/' + REVIEW_TARGET + '，稍后还会出现'
+        : '已按「蒙的」记为答错，已加入今日错题队列，今天还要复习 ' + REVIEW_TARGET + ' 遍';
     } else if (completedToday) {
       hint = '今日错题已复习满 ' + REVIEW_TARGET + ' 遍，下次复习：' + reviewHint(record.nextReviewAt);
     } else if (!judged.correct && !judged.wasInWrongQueue) {
@@ -1117,18 +1249,30 @@
       ? optionListHtml(parsed.options, chosenLetter, correctLetter)
       : '<div class="your-answer"><span>你的答案</span><p>' + esc(judged.raw) + '</p></div>';
 
+    const resultText = judged.manual
+      ? '✓ 回答正确（已按你的判断改判）'
+      : judged.guessed
+        ? '✗ 已标为「蒙的」，按答错处理'
+        : judged.correct
+          ? '✓ 回答正确'
+          : '✗ 回答错误';
+    const canMarkGuessed = judged.correct && !judged.manual && !judged.guessed;
+
     stageEl.innerHTML =
       '<article class="card q-card is-answered">' +
         '<div class="q-meta">' +
           '<span class="badge badge-type">' + esc(item.q.type || '其他') + '</span>' +
           '<span class="badge">' + esc(item.subjectName) + '</span>' +
           '<span class="badge">' + esc(item.chapterName) + '</span>' +
+          starButton(item.q.id) +
         '</div>' +
         '<p class="q-text">' + esc(stem) + '</p>' +
         answerBlock +
         '<div class="feedback ' + (judged.correct ? 'is-correct' : 'is-wrong') + '" role="status">' +
-          '<p class="result-line">' + (judged.correct ? '✓ 回答正确' : '✗ 回答错误') +
-            (judged.manual ? '（已按你的判断记为正确）' : '') + '</p>' +
+          '<p class="result-line">' + resultText + '</p>' +
+          (canMarkGuessed
+            ? '<button class="btn btn-ghost btn-sm guess-btn" data-action="guessed" type="button">其实是蒙的，算错</button>'
+            : '') +
           '<p class="feedback-line"><span>正确答案</span>' + esc(answer) + '</p>' +
           '<p class="feedback-line"><span>解析</span>' + esc(explanation) + '</p>' +
           '<p class="next-review">' + esc(hint) + '</p>' +
@@ -1179,6 +1323,8 @@
     const now = Date.now();
     const correct = checkAnswer(raw, item.q);
     const record = ensureQState(id, now);
+    // 记下作答前的状态：如果这题最后被标成「蒙的」，要按答错重新记
+    const snapshot = Object.assign({}, record);
     const wasInWrongQueue = !!record.inWrongQueue;
 
     quiz.answered += 1;
@@ -1191,6 +1337,7 @@
     } else {
       applyWrong(record, now);
       quiz.wrongIds.add(id);
+      quiz.wrongLog.set(id, String(raw));
       quiz.pending.shift();
       requeueQuestion(id);
     }
@@ -1201,6 +1348,8 @@
       raw: raw,
       correct: correct,
       manual: false,
+      guessed: false,
+      snapshot: snapshot,
       parsed: quiz.parsed,
       wasInWrongQueue: wasInWrongQueue,
     };
@@ -1227,10 +1376,44 @@
 
     quiz.correct += 1;
     quiz.wrongIds.delete(judged.item.q.id);
+    quiz.wrongLog.delete(judged.item.q.id);
     judged.correct = true;
     judged.manual = true;
+    judged.guessed = false;
 
     saveState();
+    renderAnswered();
+    updateProgress();
+    updateDock();
+  }
+
+  // 答对之后发现是蒙的：回到作答前的状态，按答错重记
+  function markAsGuessed() {
+    if (!quiz || !quiz.judged) return;
+    const judged = quiz.judged;
+    if (!judged.correct || judged.manual || judged.guessed) return;
+
+    const id = judged.item.q.id;
+    const now = Date.now();
+    const record = ensureQState(id, now);
+    if (judged.snapshot) {
+      Object.keys(record).forEach(function (key) {
+        delete record[key];
+      });
+      Object.assign(record, judged.snapshot);
+    }
+    applyWrong(record, now);
+
+    quiz.correct = Math.max(0, quiz.correct - 1);
+    quiz.wrongIds.add(id);
+    quiz.wrongLog.set(id, String(judged.raw));
+    requeueQuestion(id);
+
+    judged.correct = false;
+    judged.guessed = true;
+
+    saveState();
+    showToast('已按「蒙的」记为答错');
     renderAnswered();
     updateProgress();
     updateDock();
@@ -1259,6 +1442,31 @@
     }).length;
   }
 
+  function reviewItemHtml(item) {
+    const raw = quiz.wrongLog.get(item.q.id);
+    const stem = String(item.q.question || '').split('\n')[0].trim();
+    const preview = stem.length > 48 ? stem.slice(0, 48) + '…' : stem;
+    const answer = formatAnswer(item.q.answer);
+    const explanation = (item.q.explanation && item.q.explanation.trim())
+      ? item.q.explanation.trim()
+      : '正确答案是：' + answer;
+    return (
+      '<li class="review-item">' +
+        '<details>' +
+          '<summary>' +
+            '<span class="review-stem">' + esc(preview) + '</span>' +
+            '<span class="chip">' + esc(item.chapterName) + '</span>' +
+          '</summary>' +
+          '<div class="review-body">' +
+            '<p><span>你的答案</span>' + esc(raw == null || raw === '' ? '未作答' : raw) + '</p>' +
+            '<p><span>正确答案</span>' + esc(answer) + '</p>' +
+            '<p><span>解析</span>' + esc(explanation) + '</p>' +
+          '</div>' +
+        '</details>' +
+      '</li>'
+    );
+  }
+
   function renderComplete() {
     if (!quiz || !stageEl) return;
     const accuracy = quiz.answered ? Math.round((quiz.correct * 100) / quiz.answered) : 0;
@@ -1278,6 +1486,18 @@
       return;
     }
 
+    const wrongItems = Array.from(quiz.wrongIds)
+      .map(function (id) {
+        return quiz.byId.get(id);
+      })
+      .filter(Boolean);
+    const reviewHtml = wrongItems.length
+      ? '<section class="card review-card">' +
+          '<div class="card-head"><h2>本轮错题回顾</h2><span class="chip">' + wrongItems.length + ' 题</span></div>' +
+          '<ul class="review-list">' + wrongItems.map(reviewItemHtml).join('') + '</ul>' +
+        '</section>'
+      : '';
+
     stageEl.innerHTML =
       '<article class="card done-card">' +
         '<p class="eyebrow">本轮完成</p>' +
@@ -1294,7 +1514,8 @@
           '<a class="btn btn-primary" href="#/">返回目录</a>' +
           '<a class="btn btn-ghost" href="' + quiz.backHref + '">返回上一级</a>' +
         '</div>' +
-      '</article>';
+      '</article>' +
+      reviewHtml;
   }
 
   /* ====================== 底部操作栏 ====================== */
@@ -1410,7 +1631,7 @@
             '<p class="wrong-meta">' + esc(row.item.chapterName) + ' · 累计错 ' + (Number(record.wrongCount) || 0) +
               ' 次 · 最近' + (record.lastResult === 'correct' ? '答对' : '答错') + '</p>' +
           '</div>' +
-          status +
+          '<div class="row-side">' + status + starButton(row.item.q.id) + '</div>' +
         '</li>'
       );
     }).join('');
@@ -1448,6 +1669,381 @@
         ? '<section class="card card-list"><ul class="wrong-list">' + listHtml + '</ul></section>'
         : '<section class="card empty-card">' + esc(emptyText) + '</section>') +
       '<p class="page-foot muted small">错题当天至少复习 ' + REVIEW_TARGET + ' 遍，且最后一遍要答对才移出今日队列。</p>';
+  }
+
+  /* ====================== 收藏夹 ====================== */
+
+  async function renderFavorites(token) {
+    const index = await loadIndex();
+    if (token !== renderToken) return;
+
+    const results = await Promise.allSettled(
+      index.subjects.map(function (subject) {
+        return loadSubject(subject);
+      })
+    );
+    if (token !== renderToken) return;
+
+    const warnings = [];
+    let items = [];
+    results.forEach(function (result, i) {
+      const subject = index.subjects[i];
+      if (result.status === 'fulfilled') {
+        items = items.concat(toItems(result.value, subject));
+      } else {
+        warnings.push(subject.name + '：' + (result.reason && result.reason.message ? result.reason.message : '加载失败'));
+      }
+    });
+
+    const byId = new Map();
+    items.forEach(function (item) {
+      byId.set(item.q.id, item);
+    });
+    const ids = Object.keys(state.bookmarks).sort(function (a, b) {
+      return (state.bookmarks[b] || 0) - (state.bookmarks[a] || 0);
+    });
+    const rows = ids
+      .map(function (id) {
+        return byId.get(id);
+      })
+      .filter(Boolean);
+    const missing = ids.length - rows.length;
+    const todayCount = rows.filter(function (item) {
+      const record = readQState(item.q.id);
+      return !!(record && record.inWrongQueue);
+    }).length;
+
+    const listHtml = rows.map(function (item) {
+      const stem = String(item.q.question || '').split('\n')[0].trim();
+      const preview = stem.length > 42 ? stem.slice(0, 42) + '…' : stem;
+      const record = readQState(item.q.id);
+      let status = '<span class="chip">未做</span>';
+      if (record && record.inWrongQueue) {
+        status = '<span class="chip chip-warn">今日错题</span>';
+      } else if (record && record.mastered) {
+        status = '<span class="chip chip-ok">已掌握</span>';
+      } else if (record && Number(record.attempts) > 0) {
+        status = '<span class="chip">已学</span>';
+      }
+      const wrongPart = record && Number(record.wrongCount)
+        ? ' · 累计错 ' + (Number(record.wrongCount) || 0) + ' 次'
+        : '';
+      return (
+        '<li class="wrong-row">' +
+          '<div class="wrong-main">' +
+            '<p class="wrong-stem">' + esc(preview) + '</p>' +
+            '<p class="wrong-meta">' + esc(item.chapterName) + wrongPart + '</p>' +
+          '</div>' +
+          '<div class="row-side">' + status + starButton(item.q.id) + '</div>' +
+        '</li>'
+      );
+    }).join('');
+
+    viewEl.innerHTML =
+      '<header class="page-head">' +
+        '<div>' +
+          '<p class="eyebrow">收藏夹</p>' +
+          '<h1>重点标记</h1>' +
+          '<p class="muted">已收藏 ' + rows.length + ' 道' +
+            (todayCount ? ' · 其中今日错题 ' + todayCount + ' 道' : '') + '</p>' +
+        '</div>' +
+        '<a class="btn btn-ghost btn-sm" href="#/">返回目录</a>' +
+      '</header>' +
+      (warnings.length
+        ? '<div class="banner banner-warn"><strong>部分科目加载失败</strong><ul>' +
+          warnings.map(function (warning) { return '<li>' + esc(warning) + '</li>'; }).join('') +
+          '</ul></div>'
+        : '') +
+      (rows.length
+        ? '<div class="btn-row">' +
+            '<a class="btn btn-primary" href="#/quiz/fav">复习收藏题（' + rows.length + '）</a>' +
+            '<a class="btn btn-ghost" href="#/wrong">打开错题本</a>' +
+          '</div>'
+        : '') +
+      (missing
+        ? '<p class="muted small" style="margin-top:10px">另有 ' + missing +
+          ' 道收藏题已不在题库里（题库更新时被删除），不会计入统计。</p>'
+        : '') +
+      (rows.length
+        ? '<section class="card card-list"><ul class="wrong-list">' + listHtml + '</ul></section>'
+        : '<section class="card empty-card">还没有收藏的题。<br>做题时点题目右上角的 ☆ 就能收藏，适合标记「总记不住」的题。</section>') +
+      '<p class="page-foot muted small">收藏只记录题号，题库更新后题目和解析会自动跟着变。</p>';
+  }
+
+  /* ====================== 备份 / 恢复 ====================== */
+
+  let backupView = { info: null, error: '', replacePending: false, done: '' };
+
+  function formatDateTime(ts) {
+    const date = new Date(ts);
+    return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) +
+      ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+  }
+
+  function backupFileName() {
+    const date = new Date();
+    return 'fuxi-backup-' + date.getFullYear() + pad(date.getMonth() + 1) + pad(date.getDate()) +
+      '-' + pad(date.getHours()) + pad(date.getMinutes()) + '.json';
+  }
+
+  function backupPayload() {
+    return {
+      app: 'fuxi',
+      kind: 'quiz-backup',
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      questions: state.questions,
+      bookmarks: state.bookmarks,
+    };
+  }
+
+  function downloadBlob(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 6000);
+  }
+
+  function exportBackup() {
+    const payload = backupPayload();
+    const text = JSON.stringify(payload, null, 2);
+    downloadBlob(new Blob([text], { type: 'application/json' }), backupFileName());
+    showToast('已导出 ' + Object.keys(payload.questions).length + ' 条记录');
+  }
+
+  function shareBackup() {
+    const name = backupFileName();
+    const text = JSON.stringify(backupPayload(), null, 2);
+    if (!navigator.share || !navigator.canShare) {
+      showToast('这个浏览器不支持分享文件，请用「导出备份文件」');
+      return;
+    }
+    let file = null;
+    try {
+      file = new File([text], name, { type: 'application/json' });
+    } catch (err) {
+      file = null;
+    }
+    if (!file || !navigator.canShare({ files: [file] })) {
+      showToast('这个浏览器不支持分享文件，请用「导出备份文件」');
+      return;
+    }
+    navigator.share({ files: [file], title: '复习刷题备份' }).catch(function () {
+      // 用户取消分享，不用提示
+    });
+  }
+
+  function readFileText(file) {
+    if (file && typeof file.text === 'function') return file.text();
+    return new Promise(function (resolve, reject) {
+      const reader = new FileReader();
+      reader.onload = function () {
+        resolve(String(reader.result || ''));
+      };
+      reader.onerror = function () {
+        reject(new Error('读不出这个文件，请确认它是导出的 JSON。'));
+      };
+      reader.readAsText(file);
+    });
+  }
+
+  function parseBackup(text) {
+    let data;
+    try {
+      data = JSON.parse(String(text || '').replace(/^\uFEFF/, ''));
+    } catch (err) {
+      throw new Error('这不是有效的 JSON 文件。');
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('文件内容不是备份格式。');
+    }
+    const source = data.questions;
+    if (!source || typeof source !== 'object' || Array.isArray(source)) {
+      throw new Error('备份里没有 questions 字段，可能不是本应用导出的文件。');
+    }
+    const ids = Object.keys(source);
+    if (!ids.length) throw new Error('备份里没有任何学习记录。');
+    if (ids.length > 20000) throw new Error('备份里的记录太多，已停止导入。');
+
+    const questions = {};
+    ids.forEach(function (id) {
+      if (!isValidId(id)) return;
+      const record = sanitizeRecord(source[id]);
+      if (record) questions[id] = record;
+    });
+    const count = Object.keys(questions).length;
+    if (!count) throw new Error('备份里没有可识别的题目记录。');
+
+    const bookmarks = sanitizeBookmarks(data.bookmarks);
+    const exportedAt = Number(Date.parse(data.exportedAt));
+    return {
+      questions: questions,
+      bookmarks: bookmarks,
+      count: count,
+      bookmarkCount: Object.keys(bookmarks).length,
+      exportedAt: exportedAt > 0 ? exportedAt : 0,
+    };
+  }
+
+  function onFileChange(event) {
+    const input = event.target;
+    if (!input || input.id !== 'import-file') return;
+    const file = input.files && input.files[0];
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) {
+      backupView = { info: null, error: '文件太大（超过 8MB），不像是本应用的备份。', replacePending: false, done: '' };
+      renderBackup();
+      return;
+    }
+    readFileText(file)
+      .then(function (text) {
+        backupView = { info: parseBackup(text), error: '', replacePending: false, done: '' };
+        renderBackup();
+      })
+      .catch(function (err) {
+        backupView = {
+          info: null,
+          error: err && err.message ? err.message : '读取文件失败。',
+          replacePending: false,
+          done: '',
+        };
+        renderBackup();
+      });
+    input.value = '';
+  }
+
+  function applyBackup(mode) {
+    const info = backupView.info;
+    if (!info) return;
+
+    const before = Object.keys(state.questions).length;
+    let added = 0;
+    let updated = 0;
+    let kept = 0;
+
+    if (mode === 'replace') {
+      state.questions = info.questions;
+    } else {
+      Object.keys(info.questions).forEach(function (id) {
+        const incoming = info.questions[id];
+        const current = state.questions[id];
+        if (!current) {
+          state.questions[id] = incoming;
+          added += 1;
+          return;
+        }
+        const currentAt = Number(current.lastAnsweredAt) || 0;
+        const incomingAt = Number(incoming.lastAnsweredAt) || 0;
+        if (
+          incomingAt > currentAt ||
+          (incomingAt === currentAt && (Number(incoming.attempts) || 0) > (Number(current.attempts) || 0))
+        ) {
+          state.questions[id] = incoming;
+          updated += 1;
+        } else {
+          kept += 1;
+        }
+      });
+    }
+
+    let favAdded = 0;
+    Object.keys(info.bookmarks).forEach(function (id) {
+      if (!state.bookmarks[id]) {
+        state.bookmarks[id] = info.bookmarks[id];
+        favAdded += 1;
+      }
+    });
+
+    saveState();
+    backupView = {
+      info: null,
+      error: '',
+      replacePending: false,
+      done: mode === 'replace'
+        ? '已用备份替换：本机原有 ' + before + ' 条记录，现在是 ' + Object.keys(state.questions).length +
+          ' 条，收藏新增 ' + favAdded + ' 道。'
+        : '已合并：新增 ' + added + ' 条、更新 ' + updated + ' 条、保留本机较新的 ' + kept +
+          ' 条，收藏新增 ' + favAdded + ' 道。',
+    };
+    renderBackup();
+  }
+
+  function renderBackup() {
+    const records = Object.keys(state.questions).length;
+    const favs = bookmarkCount();
+    const info = backupView.info;
+
+    let panel = '';
+    if (backupView.error) {
+      panel =
+        '<div class="banner banner-warn" style="margin-top:12px"><strong>无法导入</strong>' +
+          '<p>' + esc(backupView.error) + '</p></div>';
+    } else if (info) {
+      const modeHint = backupView.replacePending
+        ? '<p class="import-warn">替换会用备份整份覆盖本机记录：现有 ' + records +
+            ' 条会被清掉（收藏会合并保留）。确定吗？</p>' +
+          '<div class="btn-row">' +
+            '<button class="btn btn-danger" data-action="import-replace-confirm" type="button">确认替换</button>' +
+            '<button class="btn btn-ghost" data-action="import-cancel" type="button">取消</button>' +
+          '</div>'
+        : '<div class="btn-row">' +
+            '<button class="btn btn-primary" data-action="import-merge" type="button">合并导入</button>' +
+            '<button class="btn btn-ghost" data-action="import-replace" type="button">替换本机</button>' +
+          '</div>' +
+          '<p class="muted small" style="margin-top:8px">' +
+            '合并：同一道题取最近作答的那条记录，收藏取并集。替换：本机进度整份换成备份。</p>';
+      panel =
+        '<div class="import-box">' +
+          '<p class="import-title">已读取备份</p>' +
+          '<ul class="import-facts">' +
+            '<li>导出时间：' + esc(info.exportedAt ? formatDateTime(info.exportedAt) : '未标注') + '</li>' +
+            '<li>题目记录：' + info.count + ' 条</li>' +
+            '<li>收藏：' + info.bookmarkCount + ' 道</li>' +
+          '</ul>' +
+          modeHint +
+        '</div>';
+    }
+
+    viewEl.innerHTML =
+      '<header class="page-head">' +
+        '<div>' +
+          '<p class="eyebrow">数据备份</p>' +
+          '<h1>导出 / 导入</h1>' +
+          '<p class="muted">换手机或重装浏览器前导出一份，新设备上导入即可恢复进度和收藏</p>' +
+        '</div>' +
+        '<a class="btn btn-ghost btn-sm" href="#/">返回目录</a>' +
+      '</header>' +
+      (backupView.done
+        ? '<div class="banner banner-done">' + esc(backupView.done) + '</div>'
+        : '') +
+      '<section class="card">' +
+        '<div class="card-head"><h2>本机进度</h2><span class="chip">' + records + ' 条记录</span></div>' +
+        '<p class="muted small">题目记录 ' + records + ' 条 · 收藏 ' + favs + ' 道' +
+          (state.updatedAt ? ' · 最近更新 ' + esc(formatDateTime(state.updatedAt)) : '') + '</p>' +
+        '<div class="btn-row">' +
+          '<button class="btn btn-primary" data-action="export" type="button">导出备份文件</button>' +
+          (typeof navigator.share === 'function'
+            ? '<button class="btn btn-ghost" data-action="share" type="button">分享 / 存到「文件」</button>'
+            : '') +
+        '</div>' +
+        '<p class="muted small" style="margin-top:10px">文件名类似 fuxi-backup-20261130-1902.json。' +
+          '备份只包含学习记录和收藏，不含题库；iOS 上如果没弹出下载，用旁边的分享按钮存到「文件」。</p>' +
+      '</section>' +
+      '<section class="card">' +
+        '<div class="card-head"><h2>导入备份</h2><span class="chip">JSON</span></div>' +
+        '<p class="muted small">选择之前导出的备份文件，先预览再决定合并还是替换。</p>' +
+        '<input id="import-file" class="file-input" type="file" accept="application/json,.json">' +
+        '<label class="btn btn-ghost btn-block file-label" for="import-file">选择备份文件</label>' +
+        panel +
+      '</section>' +
+      '<p class="page-foot muted small">导入只影响本机浏览器，不会上传任何数据。</p>';
   }
 
   /* ====================== 统计页 ====================== */
@@ -1504,6 +2100,8 @@
         '</div>' +
         '<div class="head-actions">' +
           '<a class="btn btn-ghost btn-sm" href="#/wrong">错题本</a>' +
+          '<a class="btn btn-ghost btn-sm" href="#/favorites">收藏夹（' + bookmarkCount() + '）</a>' +
+          '<a class="btn btn-ghost btn-sm" href="#/backup">备份</a>' +
           '<a class="btn btn-ghost btn-sm" href="#/">返回目录</a>' +
         '</div>' +
       '</header>' +
@@ -1520,6 +2118,11 @@
       '<section class="card">' +
         '<div class="card-head"><h2>按科目</h2><span class="chip">' + rows.length + ' 个科目</span></div>' +
         '<ul class="stat-list">' + list + '</ul>' +
+      '</section>' +
+      '<section class="card">' +
+        '<div class="card-head"><h2>数据备份</h2><span class="chip">本机</span></div>' +
+        '<p class="muted small">换手机或重装浏览器前，先导出一份 JSON；新设备上导入即可恢复进度和收藏。</p>' +
+        '<div class="btn-row"><a class="btn btn-ghost" href="#/backup">备份 / 恢复</a></div>' +
       '</section>' +
       '<p class="page-foot muted small">题库更新后，已删除题目的旧记录不会计入统计；如需清空请到题库管理页重置。</p>';
   }
@@ -1594,11 +2197,47 @@
       route();
       return;
     }
+    if (action === 'fav') {
+      const id = actionEl.getAttribute('data-id') || '';
+      const result = toggleBookmark(id);
+      if (result === 'on') showToast('已收藏');
+      else if (result === 'off') showToast('已取消收藏');
+      syncStarButtons(id);
+      if (parseRoute().name === 'favorites') route();
+      return;
+    }
+    if (action === 'export') {
+      exportBackup();
+      return;
+    }
+    if (action === 'share') {
+      shareBackup();
+      return;
+    }
+    if (action === 'import-merge') {
+      applyBackup('merge');
+      return;
+    }
+    if (action === 'import-replace') {
+      backupView.replacePending = true;
+      renderBackup();
+      return;
+    }
+    if (action === 'import-replace-confirm') {
+      applyBackup('replace');
+      return;
+    }
+    if (action === 'import-cancel') {
+      backupView.replacePending = false;
+      renderBackup();
+      return;
+    }
     if (!quiz) return;
     if (action === 'pick') pickOption(actionEl.getAttribute('data-letter') || '');
     else if (action === 'submit') submitAnswer();
     else if (action === 'next') nextQuestion();
     else if (action === 'mark-correct') markAsCorrect();
+    else if (action === 'guessed') markAsGuessed();
   }
 
   function onKeydown(event) {
@@ -1655,6 +2294,7 @@
     }
 
     document.addEventListener('click', onClick);
+    document.addEventListener('change', onFileChange);
     document.addEventListener('keydown', onKeydown);
     window.addEventListener('hashchange', route);
     window.addEventListener('storage', onStorage);
