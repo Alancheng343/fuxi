@@ -346,6 +346,7 @@ body.has-dock .view {
 
 .subject-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -439,6 +440,10 @@ body.has-dock .view {
   border-top: 1px solid var(--border);
 }
 
+.chapter-list > li:last-child .chapter-row {
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+
 .chapter-row {
   display: flex;
   align-items: center;
@@ -458,7 +463,15 @@ body.has-dock .view {
   min-width: 0;
 }
 
+.chapter-top {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
 .chapter-name {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 16px;
   font-weight: 600;
   line-height: 1.4;
@@ -1483,6 +1496,137 @@ body.has-dock .view {
   margin-right: 8px;
   font-size: 12px;
   font-weight: 700;
+}
+
+/* ---------- 今日完成状态 ---------- */
+
+.chapter-row {
+  transition: background-color 0.15s ease;
+}
+
+.chapter-row.is-done {
+  background: var(--ok-soft);
+  box-shadow: inset 3px 0 0 var(--ok);
+}
+
+.chapter-row.is-done .chapter-name {
+  color: var(--ok);
+}
+
+.chapter-row.is-done .chev {
+  color: var(--ok);
+}
+
+.chapter-row.is-idle {
+  background: var(--surface-3);
+}
+
+.chapter-row.is-idle .chapter-name {
+  color: var(--text-2);
+}
+
+.chapter-row.is-idle .chev {
+  color: var(--text-2);
+  opacity: 0.6;
+}
+
+.meta-flag {
+  flex: none;
+  padding: 1px 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.chapter-row.is-done .meta-flag {
+  border-color: var(--ok-border);
+  background: var(--surface);
+  color: var(--ok);
+}
+
+.chapter-row.is-idle .meta-flag {
+  border-color: var(--border);
+  background: transparent;
+  color: var(--text-2);
+}
+
+.subject-chips {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.subject-flag:empty {
+  display: none;
+}
+
+.subject-card.is-done-today {
+  border-color: var(--ok-border);
+}
+
+.subject-card.is-done-today .subject-name {
+  color: var(--ok);
+}
+
+.subject-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 18px;
+}
+
+.subject-stats span {
+  white-space: nowrap;
+}
+
+.subject-card.is-idle-today .subject-name {
+  color: var(--text-2);
+}
+
+.chip-idle {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--text-2);
+}
+
+/* ---------- 每日完成短句 ---------- */
+
+.daily-banner {
+  margin: 0 0 16px;
+  padding: 20px;
+  border: 1px solid var(--ok-border);
+  border-radius: var(--radius);
+  background: linear-gradient(135deg, var(--ok-soft), var(--surface) 72%);
+  box-shadow: var(--shadow);
+}
+
+.daily-banner .eyebrow {
+  margin-bottom: 6px;
+  color: var(--ok);
+}
+
+.cheer-text {
+  margin-top: 8px;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.75;
+  letter-spacing: 0.01em;
+}
+
+.daily-banner .muted {
+  margin-top: 10px;
+}
+
+.daily-banner + .card,
+.daily-banner + section {
+  margin-top: 14px;
 }
 
 /* ---------- 宽屏适配 ---------- */

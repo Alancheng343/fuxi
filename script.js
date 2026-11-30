@@ -15,6 +15,34 @@
   const DAY_MS = 24 * 60 * 60 * 1000;
   const QUESTION_TYPES = ['选择题', '填空题', '判断题', '简答题', '名词解释', '计算题', '其他'];
 
+  // 全库任务清零时展示的短句；按日期取，同一天固定同一句，不联网
+  const CHEER_LINES = [
+    '你不是在记住答案，你是在把陌生一点点变成熟悉。',
+    '记忆不怕慢，怕的是停；今天你又往前挪了一寸。',
+    '所谓掌握，不过是把「想不起来」练成了「想得起来」。',
+    '每一次复习，都是未来的你在向现在借力。',
+    '学习不是把答案搬进脑子，而是把问题留在心里。',
+    '今天做完的题会忘，但今天坐下来的习惯不会。',
+    '知识像路，走第二遍的时候才真正属于你。',
+    '你不是在重复，你是在把偶然变成必然。',
+    '难点不会消失，但你会一次比一次更靠近它。',
+    '把不会的题留下来，是比做对更勇敢的事。',
+    '今天的清空，是明天从容的底气。',
+    '记忆需要时间发酵，你只需要每天来搅一搅。',
+    '真正的进步，常常发生在你想停下之后的那一题。',
+    '复习不是怀疑自己，是给记忆再加一道梁。',
+    '你今天的耐心，会在考场上替你说话。',
+    '题是做不完的，但今天这一轮，你完整地做完了。',
+    '别急着变强，先让自己每天都出现。',
+    '遗忘是常态，对抗它的每一次，都算数。',
+    '把复杂拆成章节，把章节拆成今天。',
+    '走得慢的人，往往记得最牢。',
+    '你不是在刷题，你是在给未来的自己写信。',
+    '今天没有奇迹，只有一页一页翻过去的声音。',
+    '会的题让你安心，不会的题让你成长。',
+    '完成一天，就是完成了一小段自己。'
+  ];
+
   const viewEl = document.getElementById('view');
   const dockEl = document.getElementById('dock');
   const toastEl = document.getElementById('toast');
@@ -71,6 +99,19 @@
 
   function dayKey(ts) {
     return formatDay(ts);
+  }
+
+  // 按本地日期固定取一句：同一天刷新不变，换一天换一句
+  function dailyCheerLine(ts) {
+    const day = Math.floor(startOfDay(ts == null ? Date.now() : ts) / DAY_MS);
+    const index = ((day % CHEER_LINES.length) + CHEER_LINES.length) % CHEER_LINES.length;
+    return CHEER_LINES[index];
+  }
+
+  // 一个范围的今日状态：有未做题/到期复习 = pending；今日已清空 = done；无任务且今天没做 = idle
+  function dailyStatus(stats) {
+    if (!stats || stats.fresh > 0 || stats.due > 0) return 'pending';
+    return stats.answeredToday > 0 ? 'done' : 'idle';
   }
 
   function effectiveReviews(record) {
@@ -425,7 +466,19 @@
 
   function aggregate(ids) {
     const now = Date.now();
-    const result = { studied: 0, mastered: 0, due: 0, wrongQueue: 0, correct: 0, attempts: 0, accuracy: 0 };
+    const today = startOfDay(now);
+    const result = {
+      total: ids.length,
+      studied: 0,
+      fresh: 0,
+      mastered: 0,
+      due: 0,
+      wrongQueue: 0,
+      answeredToday: 0,
+      correct: 0,
+      attempts: 0,
+      accuracy: 0,
+    };
     for (let i = 0; i < ids.length; i += 1) {
       const item = readQState(ids[i]);
       if (!item || !item.attempts) continue;
@@ -433,9 +486,11 @@
       if (item.mastered) result.mastered += 1;
       if (item.inWrongQueue) result.wrongQueue += 1;
       if (item.inWrongQueue || (Number(item.nextReviewAt) || 0) <= now) result.due += 1;
+      if (item.lastAnsweredAt && startOfDay(Number(item.lastAnsweredAt)) === today) result.answeredToday += 1;
       result.correct += Number(item.correctCount) || 0;
       result.attempts += (Number(item.correctCount) || 0) + (Number(item.wrongCount) || 0);
     }
+    result.fresh = Math.max(0, result.total - result.studied);
     result.accuracy = pct(result.correct, result.attempts);
     return result;
   }
@@ -448,6 +503,98 @@
       if (id.indexOf(prefix) === 0) ids.push(id);
     });
     return aggregate(ids);
+  }
+
+  // 目录页的快速判断：只看 localStorage，不读题库。
+  // 已删除的旧题目记录只会让 studied 偏多、fresh 偏小，所以 fresh>0 一定代表真没做完。
+  function quickSubjectStats(subject) {
+    const prefix = subject.id + '-';
+    let studied = 0;
+    Object.keys(state.questions).forEach(function (id) {
+      if (id.indexOf(prefix) !== 0) return;
+      const item = readQState(id);
+      if (!item || !(Number(item.attempts) > 0)) return;
+      studied += 1;
+    });
+    const total = Number(subject.questionCount) || 0;
+    return {
+      total: total,
+      studied: studied,
+      fresh: Math.max(0, total - studied),
+    };
+  }
+
+  // 全库是否已经“今日清零”：没有未做、没有到期复习，且今天确实答过题。
+  // 先按 localStorage 快速排除，只有看起来清零时才加载全部题库核对，避免旧记录误报。
+  async function dailyAllDone() {
+    const index = await loadIndex();
+    const stats = await Promise.all(index.subjects.map(async function (subject) {
+      if (quickSubjectStats(subject).fresh > 0) return null;
+      try {
+        const data = await loadSubject(subject);
+        return aggregate(data.questions.map(function (question) {
+          return question.id;
+        }));
+      } catch (err) {
+        return null;
+      }
+    }));
+    if (stats.some(function (item) { return !item || item.fresh > 0 || item.due > 0; })) return null;
+    if (!stats.some(function (item) { return item.answeredToday > 0; })) return null;
+    const total = stats.reduce(function (sum, item) { return sum + item.total; }, 0);
+    return { total: total };
+  }
+
+  function cheerBannerHtml(total) {
+    return '<section class="daily-banner" role="status">' +
+      '<p class="eyebrow">今日全部完成</p>' +
+      '<p class="cheer-text">' + esc(dailyCheerLine(Date.now())) + '</p>' +
+      '<p class="muted small">全部 ' + total + ' 道题今日无待办，错题复习也已清空。</p>' +
+    '</section>';
+  }
+
+  // 目录页渲染完成后再补“今日完成”标记，不阻塞首屏
+  async function decorateDirectory(index, token) {
+    await Promise.all(index.subjects.map(async function (subject) {
+      if (quickSubjectStats(subject).fresh > 0) return;
+      let data;
+      try {
+        data = await loadSubject(subject);
+      } catch (err) {
+        return;
+      }
+      if (token !== renderToken) return;
+      const stats = aggregate(data.questions.map(function (question) {
+        return question.id;
+      }));
+      const status = dailyStatus(stats);
+      if (status === 'pending') return;
+      markSubject(subject.id, status);
+    }));
+
+    if (token !== renderToken) return;
+    const result = await dailyAllDone();
+    if (!result || token !== renderToken) return;
+    const slot = document.getElementById('daily-banner');
+    if (!slot) return;
+    slot.innerHTML = cheerBannerHtml(result.total);
+  }
+
+  function markSubject(id, status) {
+    const cards = viewEl.querySelectorAll('.subject-card');
+    let card = null;
+    for (let i = 0; i < cards.length; i += 1) {
+      if (cards[i].getAttribute('data-sid') === id) {
+        card = cards[i];
+        break;
+      }
+    }
+    if (!card) return;
+    card.classList.add(status === 'done' ? 'is-done-today' : 'is-idle-today');
+    const flag = card.querySelector('.subject-flag');
+    if (!flag) return;
+    flag.textContent = status === 'done' ? '今日完成' : '今日无任务';
+    flag.classList.add(status === 'done' ? 'chip-ok' : 'chip-idle');
   }
 
   /* ====================== 题库加载与校验 ====================== */
@@ -753,10 +900,13 @@
     const failed = cache.failures.get(subject.id);
     const href = '#/subject/' + encodeURIComponent(subject.id);
     return (
-      '<a class="card subject-card' + (failed ? ' is-failed' : '') + '" href="' + href + '">' +
+      '<a class="card subject-card' + (failed ? ' is-failed' : '') + '" data-sid="' + esc(subject.id) + '" href="' + href + '">' +
         '<div class="subject-head">' +
           '<h2 class="subject-name">' + esc(subject.name) + '</h2>' +
-          '<span class="chip">' + total + ' 题</span>' +
+          '<div class="subject-chips">' +
+            '<span class="chip">' + total + ' 题</span>' +
+            '<span class="chip subject-flag"></span>' +
+          '</div>' +
         '</div>' +
         '<div class="mini-stats">' +
           '<div class="mini-stat"><b>' + agg.studied + '</b><span>已学</span></div>' +
@@ -793,13 +943,18 @@
           '<a class="btn btn-ghost btn-sm" href="#/stats">学习统计</a>' +
         '</div>' +
       '</header>' +
+      '<div id="daily-banner"></div>' +
       '<section class="cta">' +
         '<a class="btn btn-primary btn-block" href="#/quiz/all">全部题目混合刷题</a>' +
-        '<p class="muted small center">点击后才并行加载全部科目题库</p>' +
+        '<p class="muted small center">题库按需加载，点开即可开始</p>' +
       '</section>' +
       '<section class="subject-grid">' + index.subjects.map(subjectCard).join('') + '</section>' +
       '<footer class="page-foot muted small">题目来自 data/ 目录；学习进度只写入 localStorage，不会上传。' +
         ' <a href="admin.html">题库管理</a></footer>';
+
+    decorateDirectory(index, token).catch(function () {
+      // 今日完成标记只是锦上添花，加载失败时保持页面原样
+    });
   }
 
   /* ====================== 章节列表 ====================== */
@@ -849,13 +1004,25 @@
           return question.id;
         });
       const chapterAgg = aggregate(chapterIds);
+      const status = dailyStatus(chapterAgg);
+      let flag = '今日完成';
+      if (status === 'idle') flag = '今日无任务';
+      if (status === 'pending') {
+        const parts = [];
+        if (chapterAgg.fresh > 0) parts.push('待做 ' + chapterAgg.fresh);
+        if (chapterAgg.due > 0) parts.push('待复习 ' + chapterAgg.due);
+        flag = parts.join(' · ');
+      }
       return (
         '<li>' +
-          '<a class="chapter-row" href="#/chapter/' + encodeURIComponent(subject.id) + '/' + encodeURIComponent(chapter.id) + '">' +
+          '<a class="chapter-row is-' + status + '" href="#/chapter/' + encodeURIComponent(subject.id) + '/' + encodeURIComponent(chapter.id) + '">' +
             '<div class="chapter-info">' +
-              '<p class="chapter-name">' + esc(chapter.name) + '</p>' +
+              '<div class="chapter-top">' +
+                '<p class="chapter-name">' + esc(chapter.name) + '</p>' +
+                '<span class="meta-flag">' + esc(flag) + '</span>' +
+              '</div>' +
               '<p class="chapter-meta">共 ' + (chapterCounts[chapter.id] || 0) + ' 题 · 已学 ' + chapterAgg.studied +
-                ' · 已掌握 ' + chapterAgg.mastered + ' · 今日待复习 ' + chapterAgg.due +
+                ' · 已掌握 ' + chapterAgg.mastered +
                 ' · 正确率 ' + (chapterAgg.attempts ? chapterAgg.accuracy + '%' : '—') + '</p>' +
             '</div>' +
             '<span class="chev" aria-hidden="true">›</span>' +
@@ -869,8 +1036,13 @@
         '<div>' +
           '<p class="eyebrow">科目</p>' +
           '<h1>' + esc(subject.name) + '</h1>' +
-          '<p class="muted">共 ' + total + ' 题 · 已学 ' + agg.studied + ' · 已掌握 ' + agg.mastered +
-            ' · 今日待复习 ' + agg.due + ' · 正确率 ' + (agg.attempts ? agg.accuracy + '%' : '—') + '</p>' +
+          '<p class="muted subject-stats">' +
+            '<span>共 ' + total + ' 题</span>' +
+            '<span>已学 ' + agg.studied + '</span>' +
+            '<span>已掌握 ' + agg.mastered + '</span>' +
+            '<span>今日待复习 ' + agg.due + '</span>' +
+            '<span>正确率 ' + (agg.attempts ? agg.accuracy + '%' : '—') + '</span>' +
+          '</p>' +
         '</div>' +
         '<a class="btn btn-ghost btn-sm" href="#/">返回目录</a>' +
       '</header>' +
@@ -1519,6 +1691,23 @@
         '</div>' +
       '</article>' +
       reviewHtml;
+
+    maybeShowDailyCheer();
+  }
+
+  // 全库今日清零时，在完成页补一张短句卡片（异步，失败不影响页面）
+  function maybeShowDailyCheer() {
+    if (!quiz || !quiz.answered) return;
+    const currentQuiz = quiz;
+    const token = renderToken;
+    dailyAllDone().then(function (result) {
+      if (!result || token !== renderToken || quiz !== currentQuiz || !stageEl) return;
+      if (stageEl.querySelector('.daily-banner')) return;
+      if (!stageEl.querySelector('.done-card')) return;
+      stageEl.insertAdjacentHTML('afterbegin', cheerBannerHtml(result.total));
+    }).catch(function () {
+      // 鼓励语只是附加内容，加载失败时保持完成页原样
+    });
   }
 
   /* ====================== 底部操作栏 ====================== */
