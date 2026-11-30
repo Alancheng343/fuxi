@@ -1,0 +1,10 @@
+{
+  "subjects": [
+    {
+      "id": "s1",
+      "name": "妇科学",
+      "file": "subject-s1.json",
+      "questionCount": 147
+    }
+  ]
+}

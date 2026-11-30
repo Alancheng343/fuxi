@@ -1,0 +1,1215 @@
+'use strict';
+
+/* ==========================================================================
+   妇科学刷题 —— 目录 / 题库加载 / 刷题 / 记忆调度
+   纯原生 JavaScript，无依赖。
+   ========================================================================== */
+
+(function () {
+  const STORAGE_KEY = 'quiz_state_v1';
+  const STAGE_INTERVALS = [0, 1, 3, 7, 15, 30]; // 天，按 stage 映射
+  const MAX_STAGE = 5;
+  const MASTER_STREAK = 3;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const NEW_TIERS = [[30, 0], [20, 3], [10, 6], [5, 10], [0, 15]]; // 到期题多 → 新题少
+  const QUESTION_TYPES = ['选择题', '填空题', '判断题', '简答题', '名词解释', '计算题', '其他'];
+
+  const viewEl = document.getElementById('view');
+  const dockEl = document.getElementById('dock');
+  const toastEl = document.getElementById('toast');
+  if (!viewEl || !dockEl) return;
+
+  const cache = {
+    index: null,
+    subjects: new Map(),
+    failures: new Map(),
+    idOwners: new Map(),
+  };
+
+  let state = loadState();
+  let quiz = null;
+  let stageEl = null;
+  let renderToken = 0;
+  let toastTimer = 0;
+
+  /* ====================== 通用工具 ====================== */
+
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+    });
+  }
+
+  function pad(value, length) {
+    let text = String(value);
+    while (text.length < (length || 2)) text = '0' + text;
+    return text;
+  }
+
+  function pct(part, total) {
+    return total > 0 ? Math.round((part * 100) / total) : 0;
+  }
+
+  function startOfDay(ts) {
+    const date = new Date(ts);
+    date.setHours(0, 0, 0, 0);
+    return date.getTime();
+  }
+
+  function startOfTomorrow(ts) {
+    const date = new Date(ts);
+    date.setHours(0, 0, 0, 0);
+    date.setDate(date.getDate() + 1);
+    return date.getTime();
+  }
+
+  function formatDay(ts) {
+    const date = new Date(ts);
+    return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
+  }
+
+  function reviewHint(ts) {
+    if (!ts) return '明天';
+    const days = Math.round((startOfDay(ts) - startOfDay(Date.now())) / DAY_MS);
+    if (days <= 0) return '今天稍后';
+    if (days === 1) return '明天（' + formatDay(ts) + '）';
+    return days + ' 天后（' + formatDay(ts) + '）';
+  }
+
+  function showToast(message) {
+    if (!toastEl) return;
+    toastEl.textContent = message;
+    toastEl.hidden = false;
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(function () {
+      toastEl.hidden = true;
+    }, 2600);
+  }
+
+  function formatAnswer(answer) {
+    return String(answer == null ? '' : answer).split(/[|｜]/).join(' / ');
+  }
+
+  function answerHint(question) {
+    if (question.type === '选择题') return '填选项字母，如 C';
+    if (question.type === '判断题') return '填 对 或 错';
+    if (question.type === '填空题') return '填关键词';
+    return '简短作答';
+  }
+
+  /* ====================== 记忆状态（localStorage） ====================== */
+
+  function emptyState() {
+    return { version: 1, updatedAt: 0, questions: {} };
+  }
+
+  function loadState() {
+    let raw = null;
+    try {
+      raw = window.localStorage.getItem(STORAGE_KEY);
+    } catch (err) {
+      return emptyState();
+    }
+    if (!raw) return emptyState();
+    try {
+      const data = JSON.parse(raw);
+      if (!data || typeof data !== 'object' || !data.questions || typeof data.questions !== 'object') {
+        return emptyState();
+      }
+      return { version: 1, updatedAt: Number(data.updatedAt) || 0, questions: data.questions };
+    } catch (err) {
+      return emptyState();
+    }
+  }
+
+  function saveState() {
+    state.updatedAt = Date.now();
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      return true;
+    } catch (err) {
+      showToast('保存失败：浏览器存储不可用或空间已满');
+      return false;
+    }
+  }
+
+  function readQState(id) {
+    const item = state.questions[id];
+    return item && typeof item === 'object' ? item : null;
+  }
+
+  function ensureQState(id, now) {
+    let item = readQState(id);
+    if (!item) {
+      item = {
+        stage: 0,
+        nextReviewAt: 0,
+        correctStreak: 0,
+        wrongCount: 0,
+        lastResult: null,
+        inWrongQueue: false,
+        mastered: false,
+        correctCount: 0,
+        attempts: 0,
+        lastAnsweredAt: 0,
+        firstSeenAt: now || Date.now(),
+      };
+      state.questions[id] = item;
+    }
+    item.stage = Math.max(0, Math.min(MAX_STAGE, Number(item.stage) || 0));
+    item.correctStreak = Math.max(0, Number(item.correctStreak) || 0);
+    item.wrongCount = Math.max(0, Number(item.wrongCount) || 0);
+    item.correctCount = Math.max(0, Number(item.correctCount) || 0);
+    item.attempts = Math.max(0, Number(item.attempts) || 0);
+    item.nextReviewAt = Number(item.nextReviewAt) || 0;
+    item.inWrongQueue = !!item.inWrongQueue;
+    item.mastered = !!item.mastered;
+    item.lastResult = item.lastResult === 'correct' || item.lastResult === 'wrong' ? item.lastResult : null;
+    return item;
+  }
+
+  function applyCorrect(item, now, manual) {
+    if (!manual) item.attempts += 1;
+    item.correctCount += 1;
+    if (manual && item.wrongCount > 0) item.wrongCount -= 1;
+    item.correctStreak += 1;
+    item.lastResult = 'correct';
+    item.lastAnsweredAt = now;
+    if (!item.firstSeenAt) item.firstSeenAt = now;
+    item.inWrongQueue = false;
+
+    const days = STAGE_INTERVALS[item.stage] || 0;
+    item.nextReviewAt = days === 0 ? startOfTomorrow(now) : now + days * DAY_MS;
+    item.stage = Math.min(MAX_STAGE, item.stage + 1);
+
+    // 连续答对达到阈值 → 已掌握；已掌握题按 30 天低频复习
+    if (item.correctStreak >= MASTER_STREAK) {
+      item.mastered = true;
+      item.stage = MAX_STAGE;
+      item.nextReviewAt = now + STAGE_INTERVALS[MAX_STAGE] * DAY_MS;
+    }
+  }
+
+  function applyWrong(item, now) {
+    item.attempts += 1;
+    item.wrongCount += 1;
+    item.correctStreak = 0;
+    item.stage = 0;
+    item.mastered = false;
+    item.inWrongQueue = true;
+    item.lastResult = 'wrong';
+    item.lastAnsweredAt = now;
+    if (!item.firstSeenAt) item.firstSeenAt = now;
+    item.nextReviewAt = startOfTomorrow(now);
+  }
+
+  function aggregate(ids) {
+    const now = Date.now();
+    const result = { studied: 0, mastered: 0, due: 0, wrongQueue: 0, correct: 0, attempts: 0, accuracy: 0 };
+    for (let i = 0; i < ids.length; i += 1) {
+      const item = readQState(ids[i]);
+      if (!item || !item.attempts) continue;
+      result.studied += 1;
+      if (item.mastered) result.mastered += 1;
+      if (item.inWrongQueue) result.wrongQueue += 1;
+      if (item.inWrongQueue || (Number(item.nextReviewAt) || 0) <= now) result.due += 1;
+      result.correct += Number(item.correctCount) || 0;
+      result.attempts += (Number(item.correctCount) || 0) + (Number(item.wrongCount) || 0);
+    }
+    result.accuracy = pct(result.correct, result.attempts);
+    return result;
+  }
+
+  // 目录页尚未加载科目文件，按题目 id 前缀（科目ID-章节ID-序号）聚合
+  function aggregateByPrefix(subjectId) {
+    const prefix = subjectId + '-';
+    const ids = [];
+    Object.keys(state.questions).forEach(function (id) {
+      if (id.indexOf(prefix) === 0) ids.push(id);
+    });
+    return aggregate(ids);
+  }
+
+  /* ====================== 题库加载与校验 ====================== */
+
+  function fetchJson(path) {
+    return fetch(path, { cache: 'no-cache' }).then(
+      function (response) {
+        if (!response.ok) {
+          throw new Error('加载 ' + path + ' 失败（HTTP ' + response.status + '），请确认文件存在。');
+        }
+        return response.text().then(function (text) {
+          try {
+            return JSON.parse(text);
+          } catch (err) {
+            throw new Error(path + ' 不是有效的 JSON 文件。');
+          }
+        });
+      },
+      function () {
+        if (window.location.protocol === 'file:') {
+          throw new Error('浏览器阻止了 file:// 页面读取本地题库文件。');
+        }
+        throw new Error('无法读取 ' + path + '，请确认路径正确并通过 HTTP 访问。');
+      }
+    );
+  }
+
+  function loadIndex() {
+    if (cache.index) return cache.index;
+
+    const promise = fetchJson('data/index.json').then(function (data) {
+      if (!data || !Array.isArray(data.subjects) || data.subjects.length === 0) {
+        throw new Error('data/index.json 格式错误：需要非空的 subjects 数组。');
+      }
+      const seen = Object.create(null);
+      data.subjects.forEach(function (subject, index) {
+        const tip = 'data/index.json 第 ' + (index + 1) + ' 个科目';
+        if (!subject || typeof subject !== 'object') throw new Error(tip + '格式错误。');
+        if (!subject.id || typeof subject.id !== 'string') throw new Error(tip + '缺少 id。');
+        if (!subject.name || typeof subject.name !== 'string') throw new Error('科目 ' + subject.id + ' 缺少 name。');
+        if (!subject.file || typeof subject.file !== 'string') throw new Error('科目 ' + subject.id + ' 缺少 file。');
+        if (/[\\/]/.test(subject.file)) throw new Error('科目 ' + subject.id + ' 的 file 只能是文件名，不能包含路径。');
+        if (seen[subject.id]) throw new Error('data/index.json 中科目 id 重复：' + subject.id);
+        seen[subject.id] = true;
+        if (subject.questionCount != null && (!Number.isFinite(Number(subject.questionCount)) || Number(subject.questionCount) < 0)) {
+          throw new Error('科目 ' + subject.id + ' 的 questionCount 不是有效数字。');
+        }
+      });
+      return data;
+    });
+
+    promise.catch(function () {
+      if (cache.index === promise) cache.index = null;
+    });
+    cache.index = promise;
+    return promise;
+  }
+
+  function loadSubject(subject) {
+    const cached = cache.subjects.get(subject.id);
+    if (cached) return cached;
+
+    const promise = fetchJson('data/' + subject.file)
+      .then(function (data) {
+        validateSubject(data, subject);
+        return data;
+      })
+      .catch(function (err) {
+        cache.subjects.delete(subject.id);
+        cache.failures.set(subject.id, err && err.message ? err.message : '加载失败');
+        throw err;
+      });
+
+    cache.subjects.set(subject.id, promise);
+    return promise;
+  }
+
+  function validateSubject(data, subject) {
+    const path = 'data/' + subject.file;
+    if (!data || typeof data !== 'object') throw new Error(path + ' 的内容不是对象。');
+    if (!data.subject || typeof data.subject.id !== 'string') throw new Error(path + ' 缺少 subject.id。');
+    if (data.subject.id !== subject.id) {
+      throw new Error(path + ' 的 subject.id（' + data.subject.id + '）与 data/index.json 中的 ' + subject.id + ' 不一致。');
+    }
+    if (!Array.isArray(data.chapters) || data.chapters.length === 0) throw new Error(path + ' 缺少 chapters 数组。');
+
+    const chapterIds = Object.create(null);
+    data.chapters.forEach(function (chapter, index) {
+      if (!chapter || typeof chapter.id !== 'string' || !chapter.id) {
+        throw new Error(path + ' 第 ' + (index + 1) + ' 个章节缺少 id。');
+      }
+      if (chapterIds[chapter.id]) throw new Error(path + ' 中章节 id 重复：' + chapter.id);
+      chapterIds[chapter.id] = true;
+    });
+
+    if (!Array.isArray(data.questions)) throw new Error(path + ' 缺少 questions 数组。');
+
+    const localIds = Object.create(null);
+    data.questions.forEach(function (question, index) {
+      if (!question || typeof question.id !== 'string' || !question.id) {
+        throw new Error(path + ' 第 ' + (index + 1) + ' 题缺少 id。');
+      }
+      if (localIds[question.id]) throw new Error(path + ' 中题目 id 重复：' + question.id);
+      localIds[question.id] = true;
+
+      const owner = cache.idOwners.get(question.id);
+      if (owner && owner !== subject.id) {
+        throw new Error('题目 id 全局重复：' + question.id + ' 同时出现在科目 ' + owner + ' 和 ' + subject.id + '。');
+      }
+      cache.idOwners.set(question.id, subject.id);
+
+      if (!chapterIds[question.chapter]) {
+        throw new Error(path + ' 的题目 ' + question.id + ' 引用了不存在的章节：' + question.chapter);
+      }
+      if (typeof question.question !== 'string' || !question.question.trim()) {
+        throw new Error(path + ' 的题目 ' + question.id + ' 题干为空。');
+      }
+      if (!QUESTION_TYPES.includes(question.type)) question.type = '其他';
+      question.answer = question.answer == null ? '' : String(question.answer);
+      question.explanation = question.explanation == null ? '' : String(question.explanation);
+    });
+
+    const declared = Number(subject.questionCount);
+    if (Number.isFinite(declared) && declared !== data.questions.length) {
+      throw new Error(
+        path + ' 实际有 ' + data.questions.length + ' 道题，与 data/index.json 中的 questionCount=' +
+        declared + ' 不一致，请更新清单。'
+      );
+    }
+  }
+
+  /* ====================== 今日队列 ====================== */
+
+  function newLimitFor(dueCount) {
+    for (let i = 0; i < NEW_TIERS.length; i += 1) {
+      if (dueCount >= NEW_TIERS[i][0]) return NEW_TIERS[i][1];
+    }
+    return 15;
+  }
+
+  function buildQueue(items) {
+    const now = Date.now();
+    const due = [];
+    const wrong = [];
+    const fresh = [];
+
+    items.forEach(function (item) {
+      const record = readQState(item.q.id);
+      if (!record || !record.attempts) {
+        fresh.push(item.q.id);
+        return;
+      }
+      if (record.inWrongQueue) wrong.push(item.q.id);
+      else if ((Number(record.nextReviewAt) || 0) <= now) due.push(item.q.id);
+    });
+
+    due.sort(function (a, b) {
+      const left = readQState(a);
+      const right = readQState(b);
+      return (Number(left && left.nextReviewAt) || 0) - (Number(right && right.nextReviewAt) || 0);
+    });
+
+    const limit = newLimitFor(due.length);
+    const picked = fresh.slice(0, limit);
+    return {
+      ids: wrong.concat(due, picked),
+      dueCount: due.length,
+      wrongCount: wrong.length,
+      newPicked: picked.length,
+      newLimit: limit,
+      freshCount: fresh.length,
+    };
+  }
+
+  /* ====================== 答案比对 ====================== */
+
+  const PUNCT_RE = /[\s\u3000,，.。、;；:：!！?？"'“”‘’`·…—\-_~～()（）\[\]【】{}《》〈〉<>/\\|｜@#$%^&*+=]/g;
+
+  function normalizeAnswer(value) {
+    let text = String(value == null ? '' : value);
+    try {
+      text = text.normalize('NFKC');
+    } catch (err) {
+      // 旧浏览器不支持 normalize 时忽略
+    }
+    return text.toLowerCase().replace(PUNCT_RE, '');
+  }
+
+  function similarity(a, b) {
+    if (a === b) return 1;
+    if (a.length < 2 || b.length < 2) return 0;
+    const grams = new Map();
+    for (let i = 0; i < a.length - 1; i += 1) {
+      const gram = a.slice(i, i + 2);
+      grams.set(gram, (grams.get(gram) || 0) + 1);
+    }
+    let hits = 0;
+    for (let i = 0; i < b.length - 1; i += 1) {
+      const gram = b.slice(i, i + 2);
+      const count = grams.get(gram) || 0;
+      if (count > 0) {
+        hits += 1;
+        grams.set(gram, count - 1);
+      }
+    }
+    return (2 * hits) / (a.length - 1 + (b.length - 1));
+  }
+
+  function canonicalBoolean(text) {
+    if (/^(对|正确|是|t|true|y|yes|√|✓)$/.test(text)) return 'true';
+    if (/^(错|错误|否|f|false|n|no|×|✗|x)$/.test(text)) return 'false';
+    return text;
+  }
+
+  function checkAnswer(input, question) {
+    const got = normalizeAnswer(input);
+    if (!got) return false;
+    const candidates = String(question.answer == null ? '' : question.answer)
+      .split(/[|｜]/)
+      .map(normalizeAnswer)
+      .filter(Boolean);
+    if (!candidates.length) return false;
+
+    const gotCanonical = canonicalBoolean(got);
+    for (let i = 0; i < candidates.length; i += 1) {
+      if (canonicalBoolean(candidates[i]) === gotCanonical) return true;
+    }
+
+    // 简答题 / 名词解释：允许要点略有出入
+    if (question.type === '简答题' || question.type === '名词解释') {
+      return candidates.some(function (candidate) {
+        return similarity(got, candidate) >= 0.72;
+      });
+    }
+    return false;
+  }
+
+  /* ====================== 路由 ====================== */
+
+  function parseRoute() {
+    const raw = String(window.location.hash || '').replace(/^#/, '');
+    const parts = raw.split('/').filter(Boolean);
+    if (!parts.length) return { name: 'directory' };
+    if (parts[0] === 'subject' && parts[1]) {
+      return { name: 'subject', sid: decodeURIComponent(parts[1]) };
+    }
+    if (parts[0] === 'chapter' && parts[1] && parts[2]) {
+      return { name: 'quiz', sid: decodeURIComponent(parts[1]), cid: decodeURIComponent(parts[2]) };
+    }
+    if (parts[0] === 'quiz' && parts[1] === 'all') return { name: 'quiz', all: true };
+    if (parts[0] === 'quiz' && parts[1]) {
+      return { name: 'quiz', sid: decodeURIComponent(parts[1]) };
+    }
+    if (parts[0] === 'stats') return { name: 'stats' };
+    return { name: 'notfound' };
+  }
+
+  async function route() {
+    const token = ++renderToken;
+    quiz = null;
+    stageEl = null;
+    hideDock();
+    state = loadState();
+    const target = parseRoute();
+
+    try {
+      if (target.name === 'directory') {
+        await renderDirectory(token);
+      } else if (target.name === 'subject') {
+        await renderSubject(target.sid, token);
+      } else if (target.name === 'quiz') {
+        await openQuiz(target, token);
+      } else if (target.name === 'stats') {
+        await renderStats(token);
+      } else {
+        renderNotFound();
+      }
+    } catch (err) {
+      if (token !== renderToken) return;
+      renderError(err && err.message ? err.message : String(err));
+    }
+
+    if (token !== renderToken) return;
+    window.scrollTo(0, 0);
+    if (!quiz) {
+      try {
+        viewEl.focus({ preventScroll: true });
+      } catch (err) {
+        // 忽略焦点异常
+      }
+    }
+  }
+
+  /* ====================== 目录页 ====================== */
+
+  function subjectCard(subject) {
+    const agg = aggregateByPrefix(subject.id);
+    const total = Number(subject.questionCount) || 0;
+    const failed = cache.failures.get(subject.id);
+    const href = '#/subject/' + encodeURIComponent(subject.id);
+    return (
+      '<a class="card subject-card' + (failed ? ' is-failed' : '') + '" href="' + href + '">' +
+        '<div class="subject-head">' +
+          '<h2 class="subject-name">' + esc(subject.name) + '</h2>' +
+          '<span class="chip">' + total + ' 题</span>' +
+        '</div>' +
+        '<div class="mini-stats">' +
+          '<div class="mini-stat"><b>' + agg.studied + '</b><span>已学</span></div>' +
+          '<div class="mini-stat"><b>' + agg.mastered + '</b><span>已掌握</span></div>' +
+          '<div class="mini-stat"><b>' + agg.due + '</b><span>今日待复习</span></div>' +
+          '<div class="mini-stat"><b>' + (agg.attempts ? agg.accuracy + '%' : '—') + '</b><span>正确率</span></div>' +
+        '</div>' +
+        '<div class="bar" aria-hidden="true"><span style="width:' + pct(agg.studied, total) + '%"></span></div>' +
+        (failed ? '<p class="chip chip-bad">加载失败：' + esc(failed) + '</p>' : '') +
+      '</a>'
+    );
+  }
+
+  async function renderDirectory(token) {
+    const index = await loadIndex();
+    if (token !== renderToken) return;
+
+    const total = index.subjects.reduce(function (sum, subject) {
+      return sum + (Number(subject.questionCount) || 0);
+    }, 0);
+
+    viewEl.innerHTML =
+      '<header class="page-head">' +
+        '<div>' +
+          '<p class="eyebrow">复习题库</p>' +
+          '<h1>复习刷题</h1>' +
+          '<p class="muted">共 ' + index.subjects.length + ' 个科目 · ' + total + ' 道题 · 进度保存在本机浏览器</p>' +
+        '</div>' +
+        '<div class="head-actions">' +
+          '<a class="btn btn-ghost btn-sm" href="#/stats">学习统计</a>' +
+          '<a class="btn btn-ghost btn-sm" href="admin.html">题库管理</a>' +
+        '</div>' +
+      '</header>' +
+      '<section class="cta">' +
+        '<a class="btn btn-primary btn-block" href="#/quiz/all">全部题目混合刷题</a>' +
+        '<p class="muted small center">点击后才并行加载全部科目题库</p>' +
+      '</section>' +
+      '<section class="subject-grid">' + index.subjects.map(subjectCard).join('') + '</section>' +
+      '<footer class="page-foot muted small">题目来自 data/ 目录；学习进度只写入 localStorage，不会上传。</footer>';
+  }
+
+  /* ====================== 章节列表 ====================== */
+
+  function subjectFailures(subject) {
+    return cache.failures.get(subject.id) || '';
+  }
+
+  async function renderSubject(sid, token) {
+    const index = await loadIndex();
+    if (token !== renderToken) return;
+
+    const subject = index.subjects.find(function (item) {
+      return item.id === sid;
+    });
+    if (!subject) {
+      renderMessage('找不到科目', 'data/index.json 中没有 id 为「' + sid + '」的科目。');
+      return;
+    }
+
+    let data;
+    try {
+      data = await loadSubject(subject);
+    } catch (err) {
+      if (token !== renderToken) return;
+      renderSubjectError(subject, err);
+      return;
+    }
+    if (token !== renderToken) return;
+
+    const ids = data.questions.map(function (question) {
+      return question.id;
+    });
+    const agg = aggregate(ids);
+    const total = data.questions.length;
+    const chapterCounts = {};
+    data.questions.forEach(function (question) {
+      chapterCounts[question.chapter] = (chapterCounts[question.chapter] || 0) + 1;
+    });
+
+    const chapters = data.chapters.map(function (chapter) {
+      const chapterIds = data.questions
+        .filter(function (question) {
+          return question.chapter === chapter.id;
+        })
+        .map(function (question) {
+          return question.id;
+        });
+      const chapterAgg = aggregate(chapterIds);
+      return (
+        '<li>' +
+          '<a class="chapter-row" href="#/chapter/' + encodeURIComponent(subject.id) + '/' + encodeURIComponent(chapter.id) + '">' +
+            '<div class="chapter-info">' +
+              '<p class="chapter-name">' + esc(chapter.name) + '</p>' +
+              '<p class="chapter-meta">共 ' + (chapterCounts[chapter.id] || 0) + ' 题 · 已学 ' + chapterAgg.studied +
+                ' · 已掌握 ' + chapterAgg.mastered + ' · 今日待复习 ' + chapterAgg.due +
+                ' · 正确率 ' + (chapterAgg.attempts ? chapterAgg.accuracy + '%' : '—') + '</p>' +
+            '</div>' +
+            '<span class="chev" aria-hidden="true">›</span>' +
+          '</a>' +
+        '</li>'
+      );
+    }).join('');
+
+    viewEl.innerHTML =
+      '<header class="page-head">' +
+        '<div>' +
+          '<p class="eyebrow">科目</p>' +
+          '<h1>' + esc(subject.name) + '</h1>' +
+          '<p class="muted">共 ' + total + ' 题 · 已学 ' + agg.studied + ' · 已掌握 ' + agg.mastered +
+            ' · 今日待复习 ' + agg.due + ' · 正确率 ' + (agg.attempts ? agg.accuracy + '%' : '—') + '</p>' +
+        '</div>' +
+        '<a class="btn btn-ghost btn-sm" href="#/">返回目录</a>' +
+      '</header>' +
+      '<a class="btn btn-primary btn-block" href="#/quiz/' + encodeURIComponent(subject.id) + '">全部章节混合刷题</a>' +
+      '<section class="card" style="margin-top:14px">' +
+        '<div class="card-head"><h2>章节</h2><span class="chip">' + data.chapters.length + ' 章</span></div>' +
+        '<ul class="chapter-list">' + chapters + '</ul>' +
+      '</section>' +
+      '<p class="page-foot muted small">点击章节进入刷题；每章只抽取本章题目。</p>';
+  }
+
+  function renderSubjectError(subject, err) {
+    viewEl.innerHTML =
+      '<header class="page-head">' +
+        '<div><p class="eyebrow">科目</p><h1>' + esc(subject.name) + '</h1></div>' +
+        '<a class="btn btn-ghost btn-sm" href="#/">返回目录</a>' +
+      '</header>' +
+      '<section class="card error-card">' +
+        '<p class="error-title">题库加载失败</p>' +
+        '<p class="error-msg">' + esc(err && err.message ? err.message : '未知错误') + '</p>' +
+        '<p class="muted small" style="margin-top:10px">请检查 data/' + esc(subject.file) + ' 是否存在、格式是否正确。</p>' +
+        '<div class="btn-row">' +
+          '<button class="btn btn-primary" data-action="retry-subject" data-sid="' + esc(subject.id) + '" type="button">重新加载</button>' +
+          '<a class="btn btn-ghost" href="#/">返回目录</a>' +
+        '</div>' +
+      '</section>';
+  }
+
+  /* ====================== 刷题 ====================== */
+
+  function toItems(data, subject, chapterId) {
+    const names = new Map();
+    data.chapters.forEach(function (chapter) {
+      names.set(chapter.id, chapter.name);
+    });
+    const list = chapterId
+      ? data.questions.filter(function (question) {
+          return question.chapter === chapterId;
+        })
+      : data.questions;
+    return list.map(function (question) {
+      return {
+        q: question,
+        subjectName: subject.name,
+        chapterName: names.get(question.chapter) || question.chapter,
+      };
+    });
+  }
+
+  async function openQuiz(target, token) {
+    const index = await loadIndex();
+    if (token !== renderToken) return;
+
+    let items = [];
+    let title = '';
+    let backHref = '#/';
+    let warnings = [];
+
+    if (target.all) {
+      const results = await Promise.allSettled(
+        index.subjects.map(function (subject) {
+          return loadSubject(subject);
+        })
+      );
+      if (token !== renderToken) return;
+
+      let loaded = 0;
+      results.forEach(function (result, i) {
+        const subject = index.subjects[i];
+        if (result.status === 'fulfilled') {
+          loaded += 1;
+          items = items.concat(toItems(result.value, subject));
+        } else {
+          warnings.push(subject.name + '：' + (result.reason && result.reason.message ? result.reason.message : '加载失败'));
+        }
+      });
+      if (!loaded) throw new Error('全部科目题库都加载失败，请检查 data/ 目录。');
+      title = '全部题目';
+      backHref = '#/';
+    } else {
+      const subject = index.subjects.find(function (item) {
+        return item.id === target.sid;
+      });
+      if (!subject) throw new Error('data/index.json 中找不到科目：' + target.sid);
+
+      const data = await loadSubject(subject);
+      if (token !== renderToken) return;
+
+      if (target.cid) {
+        const chapter = data.chapters.find(function (item) {
+          return item.id === target.cid;
+        });
+        if (!chapter) throw new Error('科目「' + subject.name + '」中找不到章节：' + target.cid);
+        items = toItems(data, subject, chapter.id);
+        title = subject.name + ' · ' + chapter.name;
+      } else {
+        items = toItems(data, subject);
+        title = subject.name + ' · 全部章节';
+      }
+      backHref = '#/subject/' + encodeURIComponent(subject.id);
+    }
+
+    if (!items.length) throw new Error('这个范围里没有题目，请检查题库文件。');
+
+    const built = buildQueue(items);
+    quiz = {
+      items: items,
+      byId: new Map(items.map(function (item) { return [item.q.id, item]; })),
+      pending: built.ids.slice(),
+      queueSize: built.ids.length,
+      answered: 0,
+      correct: 0,
+      wrongIds: new Set(),
+      judged: null,
+      title: title,
+      backHref: backHref,
+      warnings: warnings,
+      queue: built,
+    };
+
+    renderQuizShell();
+  }
+
+  function renderQuizShell() {
+    const queue = quiz.queue;
+    const parts = ['共 ' + queue.ids.length + ' 题'];
+    if (queue.dueCount) parts.push('到期复习 ' + queue.dueCount);
+    if (queue.wrongCount) parts.push('错题重练 ' + queue.wrongCount);
+    if (queue.newPicked) parts.push('新题 ' + queue.newPicked + '（上限 ' + queue.newLimit + '）');
+
+    viewEl.innerHTML =
+      '<section class="quiz-head">' +
+        '<div class="nav-row">' +
+          '<a class="btn btn-ghost btn-sm" href="' + quiz.backHref + '">← 上一级</a>' +
+          '<a class="btn btn-ghost btn-sm" href="#/">返回目录</a>' +
+        '</div>' +
+        '<h1 class="quiz-title">' + esc(quiz.title) + '</h1>' +
+        '<p class="quiz-sub muted">' + esc(parts.join(' · ')) + '</p>' +
+        '<div class="progress-strip" id="progress-strip"></div>' +
+      '</section>' +
+      (quiz.warnings.length
+        ? '<div class="banner banner-warn"><strong>部分科目加载失败</strong><ul>' +
+          quiz.warnings.map(function (warning) { return '<li>' + esc(warning) + '</li>'; }).join('') +
+          '</ul></div>'
+        : '') +
+      '<div id="quiz-stage"></div>';
+
+    stageEl = document.getElementById('quiz-stage');
+    updateProgress();
+    updateDock();
+
+    if (!quiz.pending.length) {
+      renderComplete();
+    } else {
+      renderQuestion();
+    }
+  }
+
+  function updateProgress() {
+    if (!quiz) return;
+    const strip = document.getElementById('progress-strip');
+    if (!strip) return;
+    const accuracy = quiz.answered ? Math.round((quiz.correct * 100) / quiz.answered) + '%' : '—';
+    strip.innerHTML =
+      '<span class="pill">待做 <b>' + quiz.pending.length + '</b></span>' +
+      '<span class="pill">已做 <b>' + quiz.answered + '</b></span>' +
+      '<span class="pill">正确率 <b>' + accuracy + '</b></span>';
+  }
+
+  function renderQuestion() {
+    if (!quiz || !stageEl) return;
+    const id = quiz.pending[0];
+    const item = id ? quiz.byId.get(id) : null;
+    if (!item) {
+      renderComplete();
+      return;
+    }
+
+    stageEl.innerHTML =
+      '<article class="card q-card">' +
+        '<div class="q-meta">' +
+          '<span class="badge badge-type">' + esc(item.q.type || '其他') + '</span>' +
+          '<span class="badge">' + esc(item.subjectName) + '</span>' +
+          '<span class="badge">' + esc(item.chapterName) + '</span>' +
+        '</div>' +
+        '<p class="q-text">' + esc(item.q.question) + '</p>' +
+        '<label class="field-label" for="answer-input">你的答案（' + esc(answerHint(item.q)) + '）</label>' +
+        '<textarea id="answer-input" class="answer-input" rows="2" autocomplete="off" autocapitalize="off" ' +
+          'autocorrect="off" spellcheck="false" enterkeyhint="send" ' +
+          'placeholder="输入答案后点提交，或按 Enter"></textarea>' +
+        '<div class="q-actions">' +
+          '<button class="btn btn-primary" data-action="submit" type="button">提交</button>' +
+        '</div>' +
+        '<p class="hint">Enter 提交，Shift + Enter 换行；比对时忽略大小写、全半角与常见标点。</p>' +
+      '</article>';
+
+    const input = document.getElementById('answer-input');
+    if (input && window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
+      input.focus();
+    }
+  }
+
+  function renderAnswered() {
+    if (!quiz || !stageEl || !quiz.judged) return;
+    const judged = quiz.judged;
+    const item = judged.item;
+    const record = readQState(item.q.id) || {};
+    const answer = formatAnswer(item.q.answer);
+    const explanation = (item.q.explanation && item.q.explanation.trim())
+      ? item.q.explanation.trim()
+      : '正确答案是：' + answer;
+    const hint = judged.correct
+      ? '下次复习：' + reviewHint(record.nextReviewAt)
+      : '已加入今日错题队列，稍后会再次出现';
+    const nextLabel = quiz.pending.length ? '下一题' : '查看本轮统计';
+
+    stageEl.innerHTML =
+      '<article class="card q-card is-answered">' +
+        '<div class="q-meta">' +
+          '<span class="badge badge-type">' + esc(item.q.type || '其他') + '</span>' +
+          '<span class="badge">' + esc(item.subjectName) + '</span>' +
+          '<span class="badge">' + esc(item.chapterName) + '</span>' +
+        '</div>' +
+        '<p class="q-text">' + esc(item.q.question) + '</p>' +
+        '<div class="your-answer"><span>你的答案</span><p>' + esc(judged.raw) + '</p></div>' +
+        '<div class="feedback ' + (judged.correct ? 'is-correct' : 'is-wrong') + '" role="status">' +
+          '<p class="result-line">' + (judged.correct ? '✓ 回答正确' : '✗ 回答错误') +
+            (judged.manual ? '（已按你的判断记为正确）' : '') + '</p>' +
+          '<p class="feedback-line"><span>正确答案</span>' + esc(answer) + '</p>' +
+          '<p class="feedback-line"><span>解析</span>' + esc(explanation) + '</p>' +
+          '<p class="next-review">' + esc(hint) + '</p>' +
+        '</div>' +
+        '<div class="q-actions">' +
+          (judged.correct ? '' : '<button class="btn btn-ghost" data-action="mark-correct" type="button">我答对了</button>') +
+          '<button class="btn btn-primary" data-action="next" type="button">' + nextLabel + '</button>' +
+        '</div>' +
+      '</article>';
+  }
+
+  function submitAnswer() {
+    if (!quiz || quiz.judged) return;
+    const id = quiz.pending[0];
+    if (!id) return;
+    const item = quiz.byId.get(id);
+    if (!item) return;
+
+    const input = document.getElementById('answer-input');
+    const raw = input ? input.value : '';
+    if (!raw.trim()) {
+      showToast('先写下你的答案');
+      if (input) input.focus();
+      return;
+    }
+
+    const now = Date.now();
+    const correct = checkAnswer(raw, item.q);
+    const record = ensureQState(id, now);
+
+    quiz.answered += 1;
+    if (correct) {
+      applyCorrect(record, now, false);
+      quiz.correct += 1;
+      quiz.pending.shift();
+    } else {
+      applyWrong(record, now);
+      quiz.wrongIds.add(id);
+      quiz.pending.shift();
+      // 本轮之后第 2~3 题再次出现，直到答对
+      const position = Math.min(quiz.pending.length, 2 + Math.round(Math.random()));
+      quiz.pending.splice(position, 0, id);
+    }
+
+    saveState();
+    quiz.judged = { item: item, raw: raw, correct: correct, manual: false };
+    renderAnswered();
+    updateProgress();
+    updateDock();
+  }
+
+  function markAsCorrect() {
+    if (!quiz || !quiz.judged || quiz.judged.correct) return;
+    const judged = quiz.judged;
+    const now = Date.now();
+    const record = ensureQState(judged.item.q.id, now);
+    applyCorrect(record, now, true);
+
+    const index = quiz.pending.indexOf(judged.item.q.id);
+    if (index >= 0) quiz.pending.splice(index, 1);
+
+    quiz.correct += 1;
+    quiz.wrongIds.delete(judged.item.q.id);
+    judged.correct = true;
+    judged.manual = true;
+
+    saveState();
+    renderAnswered();
+    updateProgress();
+    updateDock();
+  }
+
+  function nextQuestion() {
+    if (!quiz) return;
+    if (!quiz.pending.length) {
+      quiz.judged = null;
+      renderComplete();
+      updateProgress();
+      updateDock();
+      return;
+    }
+    quiz.judged = null;
+    renderQuestion();
+    updateProgress();
+    updateDock();
+  }
+
+  function scopeMastered() {
+    if (!quiz) return 0;
+    return quiz.items.filter(function (item) {
+      const record = readQState(item.q.id);
+      return !!(record && record.mastered);
+    }).length;
+  }
+
+  function renderComplete() {
+    if (!quiz || !stageEl) return;
+    const accuracy = quiz.answered ? Math.round((quiz.correct * 100) / quiz.answered) : 0;
+
+    if (!quiz.answered) {
+      stageEl.innerHTML =
+        '<article class="card done-card">' +
+          '<p class="eyebrow">今日队列</p>' +
+          '<h2>这个范围今天已经练完了</h2>' +
+          '<p class="muted" style="margin-top:8px">没有到期复习题，也暂无可安排的新题；' +
+            '到期题目会按复习间隔自动出现。</p>' +
+          '<div class="btn-row">' +
+            '<a class="btn btn-primary" href="#/">返回目录</a>' +
+            '<a class="btn btn-ghost" href="' + quiz.backHref + '">返回上一级</a>' +
+          '</div>' +
+        '</article>';
+      return;
+    }
+
+    stageEl.innerHTML =
+      '<article class="card done-card">' +
+        '<p class="eyebrow">本轮完成</p>' +
+        '<h2>' + esc(quiz.title) + '</h2>' +
+        '<div class="stat-grid">' +
+          '<div class="stat"><b>' + accuracy + '%</b><span>正确率</span></div>' +
+          '<div class="stat"><b>' + quiz.wrongIds.size + '</b><span>错题数</span></div>' +
+          '<div class="stat"><b>' + scopeMastered() + '</b><span>已掌握</span></div>' +
+          '<div class="stat"><b>' + quiz.answered + '</b><span>作答次数</span></div>' +
+        '</div>' +
+        '<p class="muted small" style="margin-top:12px">本轮共 ' + quiz.queueSize + ' 题；错题已按规则安排当天重复复习。</p>' +
+        '<div class="btn-row">' +
+          '<a class="btn btn-primary" href="#/">返回目录</a>' +
+          '<a class="btn btn-ghost" href="' + quiz.backHref + '">返回上一级</a>' +
+        '</div>' +
+      '</article>';
+  }
+
+  /* ====================== 底部操作栏 ====================== */
+
+  function hideDock() {
+    dockEl.hidden = true;
+    dockEl.innerHTML = '';
+    document.body.classList.remove('has-dock');
+  }
+
+  function updateDock() {
+    if (!quiz) {
+      hideDock();
+      return;
+    }
+    const nextLabel = quiz.pending.length ? '下一题' : '查看统计';
+    dockEl.innerHTML =
+      '<div class="dock-inner">' +
+        '<a class="btn btn-ghost" href="' + quiz.backHref + '">← 上一级</a>' +
+        '<a class="btn btn-ghost" href="#/">目录</a>' +
+        (quiz.judged
+          ? '<button class="btn btn-primary" data-action="next" type="button">' + nextLabel + '</button>'
+          : '') +
+      '</div>';
+    dockEl.hidden = false;
+    document.body.classList.add('has-dock');
+  }
+
+  /* ====================== 统计页 ====================== */
+
+  async function renderStats(token) {
+    const index = await loadIndex();
+    if (token !== renderToken) return;
+
+    const rows = index.subjects.map(function (subject) {
+      return {
+        subject: subject,
+        total: Number(subject.questionCount) || 0,
+        agg: aggregateByPrefix(subject.id),
+      };
+    });
+
+    const sum = rows.reduce(
+      function (acc, row) {
+        acc.total += row.total;
+        acc.studied += row.agg.studied;
+        acc.mastered += row.agg.mastered;
+        acc.due += row.agg.due;
+        acc.wrongQueue += row.agg.wrongQueue;
+        acc.correct += row.agg.correct;
+        acc.attempts += row.agg.attempts;
+        return acc;
+      },
+      { total: 0, studied: 0, mastered: 0, due: 0, wrongQueue: 0, correct: 0, attempts: 0 }
+    );
+    const accuracy = sum.attempts ? Math.round((sum.correct * 100) / sum.attempts) + '%' : '—';
+
+    const list = rows.map(function (row) {
+      const progress = pct(row.agg.studied, row.total);
+      return (
+        '<li class="stat-item" style="display:block">' +
+          '<div style="display:flex;justify-content:space-between;gap:12px;align-items:baseline">' +
+            '<h3>' + esc(row.subject.name) + '</h3>' +
+            '<span class="muted small">' + row.agg.studied + ' / ' + row.total + ' 题</span>' +
+          '</div>' +
+          '<p class="muted small" style="margin-top:4px">已掌握 ' + row.agg.mastered +
+            ' · 今日待复习 ' + row.agg.due + ' · 错题队列 ' + row.agg.wrongQueue +
+            ' · 正确率 ' + (row.agg.attempts ? row.agg.accuracy + '%' : '—') + '</p>' +
+          '<div class="bar" style="margin-top:8px" aria-hidden="true"><span style="width:' + progress + '%"></span></div>' +
+        '</li>'
+      );
+    }).join('');
+
+    viewEl.innerHTML =
+      '<header class="page-head">' +
+        '<div>' +
+          '<p class="eyebrow">学习统计</p>' +
+          '<h1>进度总览</h1>' +
+          '<p class="muted">只读取本浏览器保存的记忆状态，不会同步到其他设备</p>' +
+        '</div>' +
+        '<a class="btn btn-ghost btn-sm" href="#/">返回目录</a>' +
+      '</header>' +
+      '<section class="card">' +
+        '<div class="stat-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">' +
+          '<div class="stat"><b>' + sum.total + '</b><span>总题数</span></div>' +
+          '<div class="stat"><b>' + sum.studied + '</b><span>已学</span></div>' +
+          '<div class="stat"><b>' + sum.mastered + '</b><span>已掌握</span></div>' +
+          '<div class="stat"><b>' + sum.due + '</b><span>今日待复习</span></div>' +
+          '<div class="stat"><b>' + sum.wrongQueue + '</b><span>今日错题队列</span></div>' +
+          '<div class="stat"><b>' + accuracy + '</b><span>总正确率</span></div>' +
+        '</div>' +
+      '</section>' +
+      '<section class="card">' +
+        '<div class="card-head"><h2>按科目</h2><span class="chip">' + rows.length + ' 个科目</span></div>' +
+        '<ul class="stat-list">' + list + '</ul>' +
+      '</section>' +
+      '<p class="page-foot muted small">题库更新后，已删除题目的旧记录不会计入统计；如需清空请到题库管理页重置。</p>';
+  }
+
+  /* ====================== 错误 / 空状态 ====================== */
+
+  function renderError(message) {
+    if (window.location.protocol === 'file:') {
+      renderFileNotice();
+      return;
+    }
+    viewEl.innerHTML =
+      '<header class="page-head">' +
+        '<div><p class="eyebrow">出错了</p><h1>题库没能加载</h1></div>' +
+        '<a class="btn btn-ghost btn-sm" href="#/">返回目录</a>' +
+      '</header>' +
+      '<section class="card error-card">' +
+        '<p class="error-title">加载失败</p>' +
+        '<p class="error-msg">' + esc(message) + '</p>' +
+        '<p class="muted small" style="margin-top:10px">请确认 data/index.json 与各科目文件存在、JSON 格式正确，并通过本地 HTTP 服务器访问。</p>' +
+        '<div class="btn-row">' +
+          '<button class="btn btn-primary" data-action="reload" type="button">重新加载</button>' +
+          '<a class="btn btn-ghost" href="#/">返回目录</a>' +
+        '</div>' +
+      '</section>';
+  }
+
+  function renderFileNotice() {
+    viewEl.innerHTML =
+      '<header class="page-head">' +
+        '<div><p class="eyebrow">无法加载题库</p><h1>请通过本地 HTTP 服务器打开此页面</h1></div>' +
+      '</header>' +
+      '<section class="card error-card">' +
+        '<p>当前地址以 <code>file://</code> 开头，浏览器会拦截读取 data/ 目录下的 JSON 文件。</p>' +
+        '<p class="muted" style="margin-top:10px">在项目文件夹中启动任意静态文件服务器，例如：</p>' +
+        '<pre class="notice" style="white-space:pre-wrap">python -m http.server 8000</pre>' +
+        '<p class="muted">然后访问 <code>http://localhost:8000/</code> 即可。</p>' +
+      '</section>';
+  }
+
+  function renderMessage(title, message) {
+    viewEl.innerHTML =
+      '<header class="page-head"><div><p class="eyebrow">提示</p><h1>' + esc(title) + '</h1></div></header>' +
+      '<section class="card empty-card"><p>' + esc(message) + '</p>' +
+        '<div class="btn-row"><a class="btn btn-primary" href="#/">返回目录</a></div>' +
+      '</section>';
+  }
+
+  function renderNotFound() {
+    renderMessage('页面不存在', '这个地址没有对应的页面，请从目录重新进入。');
+  }
+
+  /* ====================== 交互绑定 ====================== */
+
+  function onClick(event) {
+    const node = event.target;
+    if (!node || !node.closest) return;
+    const actionEl = node.closest('[data-action]');
+    if (!actionEl) return;
+    const action = actionEl.getAttribute('data-action');
+
+    if (action === 'reload') {
+      window.location.reload();
+      return;
+    }
+    if (action === 'retry-subject') {
+      const sid = actionEl.getAttribute('data-sid') || '';
+      if (sid) {
+        cache.subjects.delete(sid);
+        cache.failures.delete(sid);
+      }
+      route();
+      return;
+    }
+    if (!quiz) return;
+    if (action === 'submit') submitAnswer();
+    else if (action === 'next') nextQuestion();
+    else if (action === 'mark-correct') markAsCorrect();
+  }
+
+  function onKeydown(event) {
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+    const node = event.target;
+    if (!node || node.id !== 'answer-input') return;
+    event.preventDefault();
+    submitAnswer();
+  }
+
+  function onStorage(event) {
+    if (event.key === STORAGE_KEY || event.key === null) {
+      state = loadState();
+    }
+  }
+
+  function init() {
+    if (!window.location.hash || window.location.hash === '#') {
+      try {
+        window.history.replaceState(null, '', '#/');
+      } catch (err) {
+        // 部分环境不允许修改历史记录，忽略即可
+      }
+    }
+
+    document.addEventListener('click', onClick);
+    document.addEventListener('keydown', onKeydown);
+    window.addEventListener('hashchange', route);
+    window.addEventListener('storage', onStorage);
+
+    if (window.location.protocol === 'file:') {
+      renderFileNotice();
+      return;
+    }
+    route();
+  }
+
+  init();
+})();

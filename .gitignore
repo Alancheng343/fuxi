@@ -1,0 +1,9 @@
+﻿# 原始试卷与中间产物，不进入 Pages 仓库
+妇科学临时题目/
+.backup/
+.dsh/
+.dsh-write-test.txt
+
+# 系统垃圾
+Thumbs.db
+.DS_Store
