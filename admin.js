@@ -8,6 +8,7 @@
 (function () {
   const STORAGE_KEY = 'quiz_state_v1';
   const PAGE_SIZE = 50;
+  const REVIEW_TARGET = 3;
   const TYPES = ['选择题', '填空题', '判断题', '简答题', '名词解释', '计算题', '其他'];
   const MEMORY_OPTIONS = [
     ['all', '全部'],
@@ -92,6 +93,16 @@
   function formatDateTime(ts) {
     const date = new Date(ts);
     return formatDay(ts) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+  }
+
+  function todayKey() {
+    return formatDay(Date.now());
+  }
+
+  function effectiveReviews(state) {
+    if (!state || !state.inWrongQueue) return 0;
+    if (state.reviewDate !== todayKey()) return 0;
+    return Math.min(REVIEW_TARGET, Math.max(0, Number(state.reviewsToday) || 0));
   }
 
   function formatAnswer(answer) {
@@ -470,7 +481,11 @@
         '<td class="cell-center">' + (studied ? Number(state.wrongCount) || 0 : '—') + '</td>' +
         '<td class="cell-center">' + (state && state.nextReviewAt ? esc(formatDateTime(state.nextReviewAt)) : '—') + '</td>' +
         '<td class="cell-center">' +
-          (studied ? (state.inWrongQueue ? '<span class="chip chip-warn">是</span>' : '否') : '—') +
+          (studied
+            ? (state.inWrongQueue
+                ? '<span class="chip chip-warn">是 ' + effectiveReviews(state) + '/' + REVIEW_TARGET + '</span>'
+                : '否')
+            : '—') +
         '</td>' +
         '<td class="cell-center">' +
           (studied ? (state.mastered ? '<span class="chip chip-ok">已掌握</span>' : '否') : '—') +
