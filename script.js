@@ -13,7 +13,6 @@
   const REVIEW_TARGET = 3; // 当天错题至少复习 3 遍
   const MAX_BOOKMARKS = 2000; // 收藏上限，防止 localStorage 写爆
   const DAY_MS = 24 * 60 * 60 * 1000;
-  const NEW_TIERS = [[30, 0], [20, 3], [10, 6], [5, 10], [0, 15]]; // 到期题多 → 新题少
   const QUESTION_TYPES = ['选择题', '填空题', '判断题', '简答题', '名词解释', '计算题', '其他'];
 
   const viewEl = document.getElementById('view');
@@ -582,13 +581,6 @@
 
   /* ====================== 今日队列 ====================== */
 
-  function newLimitFor(dueCount) {
-    for (let i = 0; i < NEW_TIERS.length; i += 1) {
-      if (dueCount >= NEW_TIERS[i][0]) return NEW_TIERS[i][1];
-    }
-    return 15;
-  }
-
   function buildQueue(items) {
     const now = Date.now();
     const due = [];
@@ -611,14 +603,13 @@
       return (Number(left && left.nextReviewAt) || 0) - (Number(right && right.nextReviewAt) || 0);
     });
 
-    const limit = newLimitFor(due.length);
-    const picked = fresh.slice(0, limit);
+    // 不设新题上限：范围内所有没做过的题都排进本次队列
+    const picked = fresh;
     return {
       ids: wrong.concat(due, picked),
       dueCount: due.length,
       wrongCount: wrong.length,
       newPicked: picked.length,
-      newLimit: limit,
       freshCount: fresh.length,
     };
   }
@@ -1060,7 +1051,6 @@
             }).length
           : 0,
         newPicked: 0,
-        newLimit: 0,
         freshCount: 0,
       };
     } else {
@@ -1071,7 +1061,10 @@
       byId: new Map(items.map(function (item) { return [item.q.id, item]; })),
       pending: built.ids.slice(),
       queueSize: built.ids.length,
+      mode: target.wrong ? 'wrong' : target.fav ? 'fav' : target.all ? 'all' : 'subject',
       answered: 0,
+      studyAnswered: 0,
+      reviewAnswered: 0,
       correct: 0,
       wrongIds: new Set(),
       wrongLog: new Map(),
@@ -1092,7 +1085,7 @@
     const parts = ['共 ' + queue.ids.length + ' 题'];
     if (queue.dueCount) parts.push('到期复习 ' + queue.dueCount);
     if (queue.wrongCount) parts.push('错题重练 ' + queue.wrongCount);
-    if (queue.newPicked) parts.push('新题 ' + queue.newPicked + '（上限 ' + queue.newLimit + '）');
+    if (queue.newPicked) parts.push('新题 ' + queue.newPicked);
 
     viewEl.innerHTML =
       '<section class="quiz-head">' +
@@ -1129,7 +1122,10 @@
     const accuracy = quiz.answered ? Math.round((quiz.correct * 100) / quiz.answered) + '%' : '—';
     strip.innerHTML =
       '<span class="pill">待做 <b>' + quiz.pending.length + '</b></span>' +
-      '<span class="pill">已做 <b>' + quiz.answered + '</b></span>' +
+      '<span class="pill">已学 <b>' + quiz.studyAnswered + '</b></span>' +
+      (quiz.reviewAnswered
+        ? '<span class="pill">复习 <b>' + quiz.reviewAnswered + '</b></span>'
+        : '') +
       '<span class="pill">正确率 <b>' + accuracy + '</b></span>';
   }
 
@@ -1326,8 +1322,12 @@
     // 记下作答前的状态：如果这题最后被标成「蒙的」，要按答错重新记
     const snapshot = Object.assign({}, record);
     const wasInWrongQueue = !!record.inWrongQueue;
+    // 错题本里的作答、以及当天错题在队列里的再次作答，都只算复习，不计入学习次数
+    const isReview = quiz.mode === 'wrong' || wasInWrongQueue;
 
     quiz.answered += 1;
+    if (isReview) quiz.reviewAnswered += 1;
+    else quiz.studyAnswered += 1;
     if (correct) {
       applyCorrect(record, now, false);
       quiz.correct += 1;
@@ -1498,6 +1498,10 @@
         '</section>'
       : '';
 
+    const summaryNote = quiz.reviewAnswered
+      ? '本轮共 ' + quiz.queueSize + ' 题；另有错题复习 ' + quiz.reviewAnswered + ' 遍（不计入学习次数）。'
+      : '本轮共 ' + quiz.queueSize + ' 题；错题已按规则安排当天至少 ' + REVIEW_TARGET + ' 遍复习。';
+
     stageEl.innerHTML =
       '<article class="card done-card">' +
         '<p class="eyebrow">本轮完成</p>' +
@@ -1506,10 +1510,9 @@
           '<div class="stat"><b>' + accuracy + '%</b><span>正确率</span></div>' +
           '<div class="stat"><b>' + quiz.wrongIds.size + '</b><span>错题数</span></div>' +
           '<div class="stat"><b>' + scopeMastered() + '</b><span>已掌握</span></div>' +
-          '<div class="stat"><b>' + quiz.answered + '</b><span>作答次数</span></div>' +
+          '<div class="stat"><b>' + quiz.studyAnswered + '</b><span>学习次数</span></div>' +
         '</div>' +
-        '<p class="muted small" style="margin-top:12px">本轮共 ' + quiz.queueSize + ' 题；错题已按规则安排当天至少 ' +
-          REVIEW_TARGET + ' 遍复习。</p>' +
+        '<p class="muted small" style="margin-top:12px">' + summaryNote + '</p>' +
         '<div class="btn-row">' +
           '<a class="btn btn-primary" href="#/">返回目录</a>' +
           '<a class="btn btn-ghost" href="' + quiz.backHref + '">返回上一级</a>' +

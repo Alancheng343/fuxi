@@ -1,5 +1,6 @@
-﻿# 原始试卷与中间产物，不进入 Pages 仓库
+# 原始试卷与中间产物，不进入 Pages 仓库
 妇科学临时题目/
+*临时题库/
 .backup/
 .dsh/
 .dsh-write-test.txt
