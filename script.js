@@ -158,8 +158,60 @@
     return '简短作答';
   }
 
+  // 选项身份用 origin（题库原始字母）记住，显示字母按新位置重排；
+  // 这样无论怎么打乱，判定和高亮都能找回同一个选项，不会认错。
+  function optionOrderKey(options) {
+    return options.map(function (option) { return option.origin; }).join('');
+  }
+
+  function optionByDisplay(parsed, letter) {
+    if (!parsed || !letter) return null;
+    for (let i = 0; i < parsed.options.length; i += 1) {
+      if (parsed.options[i].letter === letter) return parsed.options[i];
+    }
+    return null;
+  }
+
+  function optionByOrigin(parsed, origin) {
+    if (!parsed || !origin) return null;
+    for (let i = 0; i < parsed.options.length; i += 1) {
+      if (parsed.options[i].origin === origin) return parsed.options[i];
+    }
+    return null;
+  }
+
+  // 上一遍刚好洗出同样的顺序时，强制错开一位
+  function rotateParsedOptions(parsed) {
+    if (!parsed || parsed.options.length < 2) return parsed;
+    const rotated = parsed.options.slice(1).concat(parsed.options[0]);
+    parsed.options = rotated.map(function (option, i) {
+      return { letter: String.fromCharCode(65 + i), origin: option.origin, text: option.text };
+    });
+    return parsed;
+  }
+
+  function shuffledOptions(originOptions) {
+    const list = originOptions.slice();
+    for (let i = list.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = list[i];
+      list[i] = list[j];
+      list[j] = tmp;
+    }
+    // 洗回原顺序时再错开一位，保证“打乱”一定看得见
+    let same = true;
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].origin !== String.fromCharCode(65 + i)) {
+        same = false;
+        break;
+      }
+    }
+    if (same) list.push(list.shift());
+    return list;
+  }
+
   // 把「题干 + A. xx / B. xx」的选择题拆成题干和可点击选项
-  function parseChoiceOptions(question) {
+  function parseChoiceOptions(question, shuffle) {
     if (!question || question.type !== '选择题') return null;
     const lines = String(question.question || '').split('\n');
     let end = lines.length - 1;
@@ -181,7 +233,18 @@
 
     const stem = lines.slice(0, cursor + 1).join('\n').trim();
     if (!stem) return null;
-    return { stem: stem, options: found };
+
+    const originOptions = found.map(function (option) {
+      return { origin: option.letter, text: option.text };
+    });
+    const ordered = shuffle ? shuffledOptions(originOptions) : originOptions;
+    return {
+      stem: stem,
+      options: ordered.map(function (option, i) {
+        return { letter: letters[i], origin: option.origin, text: option.text };
+      }),
+      shuffled: !!shuffle,
+    };
   }
 
   function answerLetter(question) {
@@ -193,8 +256,29 @@
     return '';
   }
 
-  function optionListHtml(options, selectedLetter, correctLetter) {
-    const answered = !!correctLetter;
+  // 题库原始字母 → 当前屏幕上的字母
+  function correctDisplayLetter(parsed, question) {
+    const option = optionByOrigin(parsed, answerLetter(question));
+    return option ? option.letter : '';
+  }
+
+  // 反馈里的答案：用当前显示字母 + 选项内容，和屏幕上的选项一致
+  function formatChoiceAnswer(parsed, question) {
+    const option = optionByOrigin(parsed, answerLetter(question));
+    if (!option) return formatAnswer(question.answer);
+    return option.letter + ' / ' + option.text;
+  }
+
+  // 记录用户当时选的那一项，供完成页回顾显示内容
+  function choiceLogValue(parsed, letter) {
+    const option = optionByDisplay(parsed, letter);
+    return option
+      ? { letter: option.letter, text: option.text }
+      : { letter: letter, text: '' };
+  }
+
+  function optionListHtml(options, selectedLetter, correctLetter, forceAnswered) {
+    const answered = forceAnswered == null ? !!correctLetter : !!forceAnswered;
     const buttons = options.map(function (option) {
       const isCorrect = answered && option.letter === correctLetter;
       const isChosen = answered && selectedLetter === option.letter;
@@ -1240,6 +1324,7 @@
       correct: 0,
       wrongIds: new Set(),
       wrongLog: new Map(),
+      shuffleSeen: new Map(),
       judged: null,
       parsed: null,
       choice: null,
@@ -1310,13 +1395,23 @@
       return;
     }
 
-    const parsed = parseChoiceOptions(item.q);
+    const record = readQState(item.q.id);
+    // 只有错题复习的重复出现才打乱；第一次做的新题保持题库顺序
+    const shuffle = !!(record && record.inWrongQueue);
+    let parsed = parseChoiceOptions(item.q, shuffle);
+    if (parsed && parsed.shuffled) {
+      const seen = quiz.shuffleSeen.get(item.q.id);
+      if (seen === optionOrderKey(parsed.options)) parsed = rotateParsedOptions(parsed);
+      quiz.shuffleSeen.set(item.q.id, optionOrderKey(parsed.options));
+    }
     quiz.parsed = parsed;
     quiz.choice = null;
 
-    const record = readQState(item.q.id);
     const reviewBadge = record && record.inWrongQueue
       ? '<span class="badge badge-wrong">错题复习 ' + effectiveReviews(record) + '/' + REVIEW_TARGET + '</span>'
+      : '';
+    const shuffleBadge = parsed && parsed.shuffled
+      ? '<span class="badge">选项已打乱</span>'
       : '';
 
     const meta =
@@ -1325,6 +1420,7 @@
         '<span class="badge">' + esc(item.subjectName) + '</span>' +
         '<span class="badge">' + esc(item.chapterName) + '</span>' +
         reviewBadge +
+        shuffleBadge +
         starButton(item.q.id) +
       '</div>';
 
@@ -1333,7 +1429,8 @@
       body =
         '<p class="q-text">' + esc(parsed.stem) + '</p>' +
         optionListHtml(parsed.options, '', '') +
-        '<p class="hint">点选项选中，再按底部「提交答案」；键盘可按 A–E 选择。</p>';
+        '<p class="hint">' + (parsed.shuffled ? '选项顺序已打乱；' : '') +
+          '点选项选中，再按底部「提交答案」；键盘可按 A–E 选择。</p>';
     } else {
       body =
         '<p class="q-text">' + esc(item.q.question) + '</p>' +
@@ -1379,7 +1476,8 @@
     const judged = quiz.judged;
     const item = judged.item;
     const record = readQState(item.q.id) || {};
-    const answer = formatAnswer(item.q.answer);
+    const parsed = judged.parsed;
+    const answer = parsed ? formatChoiceAnswer(parsed, item.q) : formatAnswer(item.q.answer);
     const explanation = (item.q.explanation && item.q.explanation.trim())
       ? item.q.explanation.trim()
       : '正确答案是：' + answer;
@@ -1409,12 +1507,11 @@
     }
     const nextLabel = quiz.pending.length ? '下一题' : '查看本轮统计';
 
-    const parsed = judged.parsed;
-    const correctLetter = answerLetter(item.q);
+    const correctLetter = correctDisplayLetter(parsed, item.q);
     const chosenLetter = parsed ? String(judged.raw || '').trim().toUpperCase() : '';
     const stem = parsed ? parsed.stem : item.q.question;
     const answerBlock = parsed
-      ? optionListHtml(parsed.options, chosenLetter, correctLetter)
+      ? optionListHtml(parsed.options, chosenLetter, correctLetter, true)
       : '<div class="your-answer"><span>你的答案</span><p>' + esc(judged.raw) + '</p></div>';
 
     const resultText = judged.manual
@@ -1472,12 +1569,16 @@
     if (!item) return;
 
     let raw = '';
+    let judgeRaw = '';
     if (quiz.parsed) {
       if (!quiz.choice) {
         showToast('先点一个选项');
         return;
       }
       raw = quiz.choice;
+      // 判定用题库原始字母，屏幕顺序怎么变都不会认错选项
+      const chosen = optionByDisplay(quiz.parsed, raw);
+      judgeRaw = chosen ? chosen.origin : raw;
     } else {
       const input = document.getElementById('answer-input');
       raw = input ? input.value : '';
@@ -1486,10 +1587,11 @@
         if (input) input.focus();
         return;
       }
+      judgeRaw = raw;
     }
 
     const now = Date.now();
-    const correct = checkAnswer(raw, item.q);
+    const correct = checkAnswer(judgeRaw, item.q);
     const record = ensureQState(id, now);
     // 记下作答前的状态：如果这题最后被标成「蒙的」，要按答错重新记
     const snapshot = Object.assign({}, record);
@@ -1509,7 +1611,7 @@
     } else {
       applyWrong(record, now);
       quiz.wrongIds.add(id);
-      quiz.wrongLog.set(id, String(raw));
+      quiz.wrongLog.set(id, quiz.parsed ? choiceLogValue(quiz.parsed, raw) : String(raw));
       quiz.pending.shift();
       requeueQuestion(id);
     }
@@ -1532,6 +1634,8 @@
 
   function requeueQuestion(id) {
     if (!quiz) return;
+    // 同一题已在队列里就不再重复排入（例如答对后马上点「蒙的」）
+    if (quiz.pending.indexOf(id) >= 0) return;
     const position = Math.min(quiz.pending.length, 2 + Math.round(Math.random()));
     quiz.pending.splice(position, 0, id);
   }
@@ -1578,7 +1682,7 @@
 
     quiz.correct = Math.max(0, quiz.correct - 1);
     quiz.wrongIds.add(id);
-    quiz.wrongLog.set(id, String(judged.raw));
+    quiz.wrongLog.set(id, judged.parsed ? choiceLogValue(judged.parsed, String(judged.raw)) : String(judged.raw));
     requeueQuestion(id);
 
     judged.correct = false;
@@ -1618,7 +1722,13 @@
     const raw = quiz.wrongLog.get(item.q.id);
     const stem = String(item.q.question || '').split('\n')[0].trim();
     const preview = stem.length > 48 ? stem.slice(0, 48) + '…' : stem;
-    const answer = formatAnswer(item.q.answer);
+    // 回顾只显示选项内容，避免和乱序后的字母对不上
+    const parsed = parseChoiceOptions(item.q, false);
+    const correctOption = parsed ? optionByOrigin(parsed, answerLetter(item.q)) : null;
+    const answer = correctOption ? correctOption.text : formatAnswer(item.q.answer);
+    const yourAnswer = raw && typeof raw === 'object'
+      ? (raw.text || '未作答')
+      : (raw == null || raw === '' ? '未作答' : String(raw));
     const explanation = (item.q.explanation && item.q.explanation.trim())
       ? item.q.explanation.trim()
       : '正确答案是：' + answer;
@@ -1630,7 +1740,7 @@
             '<span class="chip">' + esc(item.chapterName) + '</span>' +
           '</summary>' +
           '<div class="review-body">' +
-            '<p><span>你的答案</span>' + esc(raw == null || raw === '' ? '未作答' : raw) + '</p>' +
+            '<p><span>你的答案</span>' + esc(yourAnswer) + '</p>' +
             '<p><span>正确答案</span>' + esc(answer) + '</p>' +
             '<p><span>解析</span>' + esc(explanation) + '</p>' +
           '</div>' +
