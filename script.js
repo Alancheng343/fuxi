@@ -97,6 +97,81 @@
     return '简短作答';
   }
 
+  // 把「题干 + A. xx / B. xx」的选择题拆成题干和可点击选项
+  function parseChoiceOptions(question) {
+    if (!question || question.type !== '选择题') return null;
+    const lines = String(question.question || '').split('\n');
+    let end = lines.length - 1;
+    while (end >= 0 && !lines[end].trim()) end -= 1;
+
+    const letters = ['A', 'B', 'C', 'D', 'E', 'F'];
+    const found = [];
+    let cursor = end;
+    while (cursor >= 0) {
+      const match = lines[cursor].trim().match(/^([A-F])[.．、]\s*(.+)$/);
+      if (!match) break;
+      found.unshift({ letter: match[1], text: match[2].trim() });
+      cursor -= 1;
+    }
+    if (found.length < 2) return null;
+    for (let i = 0; i < found.length; i += 1) {
+      if (found[i].letter !== letters[i]) return null;
+    }
+
+    const stem = lines.slice(0, cursor + 1).join('\n').trim();
+    if (!stem) return null;
+    return { stem: stem, options: found };
+  }
+
+  function answerLetter(question) {
+    const parts = String(question && question.answer != null ? question.answer : '').split(/[|｜]/);
+    for (let i = 0; i < parts.length; i += 1) {
+      const value = parts[i].trim().toUpperCase();
+      if (/^[A-F]$/.test(value)) return value;
+    }
+    return '';
+  }
+
+  function optionListHtml(options, selectedLetter, correctLetter) {
+    const answered = !!correctLetter;
+    const buttons = options.map(function (option) {
+      const isCorrect = answered && option.letter === correctLetter;
+      const isChosen = answered && selectedLetter === option.letter;
+      let className = 'option';
+      if (answered) {
+        if (isCorrect) className += ' is-correct';
+        if (isChosen && !isCorrect) className += ' is-wrong';
+      } else if (selectedLetter === option.letter) {
+        className += ' is-selected';
+      }
+
+      if (answered) {
+        const marks = [];
+        if (isCorrect) marks.push('正确答案');
+        if (isChosen && isCorrect) marks.push('你选了这项');
+        else if (isChosen) marks.push('你的选择');
+        return (
+          '<div class="' + className + '" aria-disabled="true">' +
+            '<span class="option-letter">' + option.letter + '</span>' +
+            '<span class="option-text">' + esc(option.text) + '</span>' +
+            (marks.length ? '<span class="option-mark">' + marks.join(' · ') + '</span>' : '') +
+          '</div>'
+        );
+      }
+
+      return (
+        '<button type="button" class="' + className + '" role="radio" aria-checked="' +
+          (selectedLetter === option.letter ? 'true' : 'false') + '" data-action="pick" data-letter="' + option.letter + '">' +
+          '<span class="option-letter">' + option.letter + '</span>' +
+          '<span class="option-text">' + esc(option.text) + '</span>' +
+        '</button>'
+      );
+    }).join('');
+
+    return '<div class="option-list' + (answered ? ' is-answered' : '') + '"' +
+      (answered ? '' : ' role="radiogroup" aria-label="选项"') + '>' + buttons + '</div>';
+  }
+
   /* ====================== 记忆状态（localStorage） ====================== */
 
   function emptyState() {
@@ -757,6 +832,8 @@
       correct: 0,
       wrongIds: new Set(),
       judged: null,
+      parsed: null,
+      choice: null,
       title: title,
       backHref: backHref,
       warnings: warnings,
@@ -821,13 +898,25 @@
       return;
     }
 
-    stageEl.innerHTML =
-      '<article class="card q-card">' +
-        '<div class="q-meta">' +
-          '<span class="badge badge-type">' + esc(item.q.type || '其他') + '</span>' +
-          '<span class="badge">' + esc(item.subjectName) + '</span>' +
-          '<span class="badge">' + esc(item.chapterName) + '</span>' +
-        '</div>' +
+    const parsed = parseChoiceOptions(item.q);
+    quiz.parsed = parsed;
+    quiz.choice = null;
+
+    const meta =
+      '<div class="q-meta">' +
+        '<span class="badge badge-type">' + esc(item.q.type || '其他') + '</span>' +
+        '<span class="badge">' + esc(item.subjectName) + '</span>' +
+        '<span class="badge">' + esc(item.chapterName) + '</span>' +
+      '</div>';
+
+    let body;
+    if (parsed) {
+      body =
+        '<p class="q-text">' + esc(parsed.stem) + '</p>' +
+        optionListHtml(parsed.options, '', '') +
+        '<p class="hint">点选项选中，再按底部「提交答案」；键盘可按 A–E 选择。</p>';
+    } else {
+      body =
         '<p class="q-text">' + esc(item.q.question) + '</p>' +
         '<label class="field-label" for="answer-input">你的答案（' + esc(answerHint(item.q)) + '）</label>' +
         '<textarea id="answer-input" class="answer-input" rows="2" autocomplete="off" autocapitalize="off" ' +
@@ -836,12 +925,33 @@
         '<div class="q-actions">' +
           '<button class="btn btn-primary" data-action="submit" type="button">提交</button>' +
         '</div>' +
-        '<p class="hint">Enter 提交，Shift + Enter 换行；比对时忽略大小写、全半角与常见标点。</p>' +
-      '</article>';
+        '<p class="hint">Enter 提交，Shift + Enter 换行；比对时忽略大小写、全半角与常见标点。</p>';
+    }
+
+    stageEl.innerHTML = '<article class="card q-card">' + meta + body + '</article>';
+    updateDock();
 
     const input = document.getElementById('answer-input');
     if (input && window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
       input.focus();
+    }
+  }
+
+  function pickOption(letter) {
+    if (!quiz || quiz.judged || !quiz.parsed) return;
+    const exists = quiz.parsed.options.some(function (option) {
+      return option.letter === letter;
+    });
+    if (!exists) return;
+
+    quiz.choice = letter;
+    if (!stageEl) return;
+    const nodes = stageEl.querySelectorAll('.option[data-letter]');
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i];
+      const on = node.getAttribute('data-letter') === letter;
+      node.classList.toggle('is-selected', on);
+      node.setAttribute('aria-checked', on ? 'true' : 'false');
     }
   }
 
@@ -859,6 +969,14 @@
       : '已加入今日错题队列，稍后会再次出现';
     const nextLabel = quiz.pending.length ? '下一题' : '查看本轮统计';
 
+    const parsed = judged.parsed;
+    const correctLetter = answerLetter(item.q);
+    const chosenLetter = parsed ? String(judged.raw || '').trim().toUpperCase() : '';
+    const stem = parsed ? parsed.stem : item.q.question;
+    const answerBlock = parsed
+      ? optionListHtml(parsed.options, chosenLetter, correctLetter)
+      : '<div class="your-answer"><span>你的答案</span><p>' + esc(judged.raw) + '</p></div>';
+
     stageEl.innerHTML =
       '<article class="card q-card is-answered">' +
         '<div class="q-meta">' +
@@ -866,8 +984,8 @@
           '<span class="badge">' + esc(item.subjectName) + '</span>' +
           '<span class="badge">' + esc(item.chapterName) + '</span>' +
         '</div>' +
-        '<p class="q-text">' + esc(item.q.question) + '</p>' +
-        '<div class="your-answer"><span>你的答案</span><p>' + esc(judged.raw) + '</p></div>' +
+        '<p class="q-text">' + esc(stem) + '</p>' +
+        answerBlock +
         '<div class="feedback ' + (judged.correct ? 'is-correct' : 'is-wrong') + '" role="status">' +
           '<p class="result-line">' + (judged.correct ? '✓ 回答正确' : '✗ 回答错误') +
             (judged.manual ? '（已按你的判断记为正确）' : '') + '</p>' +
@@ -880,6 +998,18 @@
           '<button class="btn btn-primary" data-action="next" type="button">' + nextLabel + '</button>' +
         '</div>' +
       '</article>';
+
+    const feedbackNode = stageEl.querySelector('.feedback');
+    if (feedbackNode) {
+      const rect = feedbackNode.getBoundingClientRect();
+      if (rect.bottom > window.innerHeight - 96) {
+        try {
+          feedbackNode.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        } catch (err) {
+          feedbackNode.scrollIntoView();
+        }
+      }
+    }
   }
 
   function submitAnswer() {
@@ -889,12 +1019,21 @@
     const item = quiz.byId.get(id);
     if (!item) return;
 
-    const input = document.getElementById('answer-input');
-    const raw = input ? input.value : '';
-    if (!raw.trim()) {
-      showToast('先写下你的答案');
-      if (input) input.focus();
-      return;
+    let raw = '';
+    if (quiz.parsed) {
+      if (!quiz.choice) {
+        showToast('先点一个选项');
+        return;
+      }
+      raw = quiz.choice;
+    } else {
+      const input = document.getElementById('answer-input');
+      raw = input ? input.value : '';
+      if (!raw.trim()) {
+        showToast('先写下你的答案');
+        if (input) input.focus();
+        return;
+      }
     }
 
     const now = Date.now();
@@ -916,7 +1055,7 @@
     }
 
     saveState();
-    quiz.judged = { item: item, raw: raw, correct: correct, manual: false };
+    quiz.judged = { item: item, raw: raw, correct: correct, manual: false, parsed: quiz.parsed };
     renderAnswered();
     updateProgress();
     updateDock();
@@ -1017,13 +1156,17 @@
       return;
     }
     const nextLabel = quiz.pending.length ? '下一题' : '查看统计';
+    let primary = '';
+    if (quiz.judged) {
+      primary = '<button class="btn btn-primary" data-action="next" type="button">' + nextLabel + '</button>';
+    } else if (quiz.parsed && quiz.pending.length) {
+      primary = '<button class="btn btn-primary" data-action="submit" type="button">提交答案</button>';
+    }
     dockEl.innerHTML =
       '<div class="dock-inner">' +
         '<a class="btn btn-ghost" href="' + quiz.backHref + '">← 上一级</a>' +
         '<a class="btn btn-ghost" href="#/">目录</a>' +
-        (quiz.judged
-          ? '<button class="btn btn-primary" data-action="next" type="button">' + nextLabel + '</button>'
-          : '') +
+        primary +
       '</div>';
     dockEl.hidden = false;
     document.body.classList.add('has-dock');
@@ -1171,17 +1314,48 @@
       return;
     }
     if (!quiz) return;
-    if (action === 'submit') submitAnswer();
+    if (action === 'pick') pickOption(actionEl.getAttribute('data-letter') || '');
+    else if (action === 'submit') submitAnswer();
     else if (action === 'next') nextQuestion();
     else if (action === 'mark-correct') markAsCorrect();
   }
 
   function onKeydown(event) {
-    if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+    if (!quiz || quiz.judged) return;
     const node = event.target;
-    if (!node || node.id !== 'answer-input') return;
-    event.preventDefault();
-    submitAnswer();
+
+    if (node && node.id === 'answer-input') {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        submitAnswer();
+      }
+      return;
+    }
+
+    if (!quiz.parsed || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+
+    const key = String(event.key || '').toUpperCase();
+    let letter = '';
+    if (/^[A-F]$/.test(key)) {
+      letter = key;
+    } else if (/^[1-6]$/.test(key)) {
+      const option = quiz.parsed.options[Number(key) - 1];
+      if (option) letter = option.letter;
+    }
+    if (letter) {
+      event.preventDefault();
+      pickOption(letter);
+      return;
+    }
+
+    if (event.key === 'Enter') {
+      const isOption = !!(node && node.closest && node.closest('.option'));
+      const isBody = !node || node === document.body;
+      if (isOption || isBody) {
+        event.preventDefault();
+        submitAnswer();
+      }
+    }
   }
 
   function onStorage(event) {

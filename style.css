@@ -609,6 +609,116 @@ body.has-dock .view {
   box-shadow: 0 0 0 3px var(--primary-soft);
 }
 
+/* 可点击选项：移动端不用弹键盘 */
+.option-list {
+  display: grid;
+  gap: 10px;
+  margin: 4px 0 14px;
+}
+
+.option {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  min-height: 56px;
+  padding: 13px 14px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease,
+    transform 0.08s ease;
+  -webkit-appearance: none;
+  appearance: none;
+  touch-action: manipulation;
+}
+
+.option:active {
+  transform: scale(0.995);
+}
+
+.option-letter {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.option-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.option-mark {
+  flex: none;
+  align-self: center;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.option.is-selected {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.option.is-selected .option-letter {
+  background: var(--primary);
+  color: var(--primary-ink);
+}
+
+.option.is-correct {
+  border-color: var(--ok-border);
+  background: var(--ok-soft);
+}
+
+.option.is-correct .option-letter {
+  background: var(--ok);
+  color: #ffffff;
+}
+
+.option.is-correct .option-mark {
+  color: var(--ok);
+}
+
+.option.is-wrong {
+  border-color: var(--bad-border);
+  background: var(--bad-soft);
+}
+
+.option.is-wrong .option-letter {
+  background: var(--bad);
+  color: #ffffff;
+}
+
+.option.is-wrong .option-mark {
+  color: var(--bad);
+}
+
+.option[aria-disabled="true"] {
+  cursor: default;
+}
+
+.option[aria-disabled="true"]:active {
+  transform: none;
+}
+
 .q-actions {
   display: flex;
   flex-wrap: wrap;
@@ -652,6 +762,7 @@ body.has-dock .view {
   border-left-width: 4px;
   border-radius: 12px;
   background: var(--surface-2);
+  scroll-margin-bottom: calc(96px + env(safe-area-inset-bottom));
 }
 
 .feedback.is-correct {
