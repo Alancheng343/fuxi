@@ -903,6 +903,12 @@ body.has-dock .view {
   overflow-wrap: anywhere;
 }
 
+/* 分段解析（【解题思路】【知识点】【易错点】【选项分析】）需要保留换行 */
+.feedback-line,
+.review-body p {
+  white-space: pre-wrap;
+}
+
 .feedback-line > span:first-child {
   display: inline-block;
   margin-right: 8px;
