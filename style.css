@@ -324,6 +324,117 @@ body.has-dock .view {
   margin-top: 8px;
 }
 
+/* ---------- 背题模式 ---------- */
+
+.recite-panel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 0 0 16px;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.recite-panel.is-on {
+  border-color: var(--primary);
+  background: linear-gradient(135deg, var(--primary-soft), var(--surface) 76%);
+}
+
+.recite-copy {
+  min-width: 0;
+}
+
+.recite-copy .eyebrow {
+  margin-bottom: 4px;
+}
+
+.recite-copy h2 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 17px;
+}
+
+.recite-copy .small {
+  margin-top: 6px;
+  line-height: 1.55;
+}
+
+.recite-switch {
+  display: inline-flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.switch-track {
+  display: flex;
+  align-items: center;
+  width: 52px;
+  height: 30px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-3);
+  transition: background-color 0.18s ease, border-color 0.18s ease;
+}
+
+.switch-thumb {
+  display: block;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(16, 24, 40, 0.25);
+  transition: transform 0.18s ease;
+}
+
+.recite-switch[aria-checked="true"] .switch-track {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+
+.recite-switch[aria-checked="true"] .switch-thumb {
+  transform: translateX(22px);
+}
+
+.recite-switch[aria-checked="true"] .switch-text {
+  color: var(--primary);
+}
+
+.badge-recite {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.banner-recite {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--text);
+}
+
+.banner-recite a {
+  margin-left: 6px;
+  font-weight: 700;
+}
+
 .subject-grid {
   display: grid;
   grid-template-columns: 1fr;
@@ -1559,6 +1670,12 @@ body.has-dock .view {
   border-color: var(--border);
   background: transparent;
   color: var(--text-2);
+}
+
+.chapter-row.is-recite .meta-flag {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
 }
 
 .subject-chips {

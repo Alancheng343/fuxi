@@ -7,6 +7,7 @@
 
 (function () {
   const STORAGE_KEY = 'quiz_state_v1';
+  const RECITE_KEY = 'quiz_recite_v1';
   const STAGE_INTERVALS = [0, 1, 3, 7, 15, 30]; // 天，按 stage 映射
   const MAX_STAGE = 5;
   const MASTER_STREAK = 3;
@@ -145,6 +146,26 @@
     toastTimer = window.setTimeout(function () {
       toastEl.hidden = true;
     }, 2600);
+  }
+
+  // 背题模式只是本机浏览偏好，单独存一个键，不进学习进度备份
+  function reciteEnabled() {
+    try {
+      return window.localStorage.getItem(RECITE_KEY) === '1';
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function setReciteEnabled(on) {
+    try {
+      if (on) window.localStorage.setItem(RECITE_KEY, '1');
+      else window.localStorage.removeItem(RECITE_KEY);
+      return true;
+    } catch (err) {
+      showToast('无法保存背题模式设置');
+      return false;
+    }
   }
 
   function formatAnswer(answer) {
@@ -1004,6 +1025,28 @@
     );
   }
 
+  function recitePanelHtml() {
+    const on = reciteEnabled();
+    return (
+      '<section class="recite-panel' + (on ? ' is-on' : '') + '">' +
+        '<div class="recite-copy">' +
+          '<p class="eyebrow">学习模式</p>' +
+          '<h2>背题模式' + (on ? ' <span class="badge badge-recite">已开启</span>' : '') + '</h2>' +
+          '<p class="muted small">' +
+            (on
+              ? '已开启：从任意入口打开题目都会直接显示答案与解析，不记录学习进度。'
+              : '开启后，从任意入口打开题目都会直接显示答案与解析；只浏览，不记录学习进度。') +
+          '</p>' +
+        '</div>' +
+        '<button class="recite-switch" type="button" role="switch" aria-checked="' + (on ? 'true' : 'false') + '"' +
+          ' data-action="toggle-recite" aria-label="背题模式">' +
+          '<span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>' +
+          '<span class="switch-text">' + (on ? '已开启' : '已关闭') + '</span>' +
+        '</button>' +
+      '</section>'
+    );
+  }
+
   async function renderDirectory(token) {
     const index = await loadIndex();
     if (token !== renderToken) return;
@@ -1013,6 +1056,7 @@
     }, 0);
     const wrongCount = wrongQueueCount();
     const favCount = bookmarkCount();
+    const recite = reciteEnabled();
 
     viewEl.innerHTML =
       '<header class="page-head">' +
@@ -1027,10 +1071,13 @@
           '<a class="btn btn-ghost btn-sm" href="#/stats">学习统计</a>' +
         '</div>' +
       '</header>' +
+      recitePanelHtml() +
       '<div id="daily-banner"></div>' +
       '<section class="cta">' +
-        '<a class="btn btn-primary btn-block" href="#/quiz/all">全部题目混合刷题</a>' +
-        '<p class="muted small center">题库按需加载，点开即可开始</p>' +
+        '<a class="btn btn-primary btn-block" href="#/quiz/all">' + (recite ? '全部题目混合背题' : '全部题目混合刷题') + '</a>' +
+        '<p class="muted small center">' +
+          (recite ? '背题模式：直接看答案与解析，不记录进度' : '题库按需加载，点开即可开始') +
+        '</p>' +
       '</section>' +
       '<section class="subject-grid">' + index.subjects.map(subjectCard).join('') + '</section>' +
       '<footer class="page-foot muted small">题目来自 data/ 目录；学习进度只写入 localStorage，不会上传。' +
@@ -1074,6 +1121,7 @@
     });
     const agg = aggregate(ids);
     const total = data.questions.length;
+    const recite = reciteEnabled();
     const chapterCounts = {};
     data.questions.forEach(function (question) {
       chapterCounts[question.chapter] = (chapterCounts[question.chapter] || 0) + 1;
@@ -1088,14 +1136,18 @@
           return question.id;
         });
       const chapterAgg = aggregate(chapterIds);
-      const status = dailyStatus(chapterAgg);
-      let flag = '今日完成';
-      if (status === 'idle') flag = '今日无任务';
-      if (status === 'pending') {
-        const parts = [];
-        if (chapterAgg.fresh > 0) parts.push('待做 ' + chapterAgg.fresh);
-        if (chapterAgg.due > 0) parts.push('待复习 ' + chapterAgg.due);
-        flag = parts.join(' · ');
+      let status = 'recite';
+      let flag = '背题';
+      if (!recite) {
+        status = dailyStatus(chapterAgg);
+        flag = '今日完成';
+        if (status === 'idle') flag = '今日无任务';
+        if (status === 'pending') {
+          const parts = [];
+          if (chapterAgg.fresh > 0) parts.push('待做 ' + chapterAgg.fresh);
+          if (chapterAgg.due > 0) parts.push('待复习 ' + chapterAgg.due);
+          flag = parts.join(' · ');
+        }
       }
       return (
         '<li>' +
@@ -1130,12 +1182,20 @@
         '</div>' +
         '<a class="btn btn-ghost btn-sm" href="#/">返回目录</a>' +
       '</header>' +
-      '<a class="btn btn-primary btn-block" href="#/quiz/' + encodeURIComponent(subject.id) + '">全部章节混合刷题</a>' +
+      (recite
+        ? '<div class="banner banner-recite"><strong>背题模式已开启</strong> 点任意章节会直接显示答案与解析，不记录学习进度。' +
+          '<a href="#/">去目录关闭</a></div>'
+        : '') +
+      '<a class="btn btn-primary btn-block" href="#/quiz/' + encodeURIComponent(subject.id) + '">' +
+        (recite ? '全部章节混合背题' : '全部章节混合刷题') +
+      '</a>' +
       '<section class="card" style="margin-top:14px">' +
         '<div class="card-head"><h2>章节</h2><span class="chip">' + data.chapters.length + ' 章</span></div>' +
         '<ul class="chapter-list">' + chapters + '</ul>' +
       '</section>' +
-      '<p class="page-foot muted small">点击章节进入刷题；每章只抽取本章题目。</p>';
+      '<p class="page-foot muted small">' +
+        (recite ? '背题模式只浏览答案与解析，不记录学习进度；关闭后恢复正常刷题。' : '点击章节进入刷题；每章只抽取本章题目。') +
+      '</p>';
   }
 
   function renderSubjectError(subject, err) {
@@ -1293,6 +1353,23 @@
 
     if (!items.length) throw new Error('这个范围里没有题目，请检查题库文件。');
 
+    // 背题模式：不建今日队列，按范围全部题目直接浏览答案
+    if (reciteEnabled()) {
+      quiz = {
+        recite: true,
+        items: items,
+        byId: new Map(items.map(function (item) { return [item.q.id, item]; })),
+        index: 0,
+        total: items.length,
+        done: false,
+        title: title,
+        backHref: backHref,
+        warnings: warnings,
+      };
+      renderReciteShell();
+      return;
+    }
+
     let built;
     if (target.wrong || target.fav) {
       built = {
@@ -1384,6 +1461,155 @@
         ? '<span class="pill">复习 <b>' + quiz.reviewAnswered + '</b></span>'
         : '') +
       '<span class="pill">正确率 <b>' + accuracy + '</b></span>';
+  }
+
+  /* ====================== 背题模式 ====================== */
+
+  function renderReciteShell() {
+    viewEl.innerHTML =
+      '<section class="quiz-head">' +
+        '<div class="nav-row">' +
+          '<a class="btn btn-ghost btn-sm" href="' + quiz.backHref + '">← 上一级</a>' +
+          '<a class="btn btn-ghost btn-sm" href="#/">返回目录</a>' +
+        '</div>' +
+        '<h1 class="quiz-title">' + esc(quiz.title) + '</h1>' +
+        '<p class="quiz-sub muted">背题模式 · 共 ' + quiz.total + ' 题 · 只浏览，不记录学习进度。' +
+          '<a href="#/">回目录可关闭</a></p>' +
+        '<div class="progress-strip" id="recite-strip"></div>' +
+      '</section>' +
+      (quiz.warnings.length
+        ? '<div class="banner banner-warn"><strong>部分科目加载失败</strong><ul>' +
+          quiz.warnings.map(function (warning) { return '<li>' + esc(warning) + '</li>'; }).join('') +
+          '</ul></div>'
+        : '') +
+      '<div id="quiz-stage"></div>';
+
+    stageEl = document.getElementById('quiz-stage');
+    updateReciteProgress();
+    updateDock();
+    renderReciteQuestion();
+  }
+
+  function updateReciteProgress() {
+    if (!quiz || !quiz.recite) return;
+    const strip = document.getElementById('recite-strip');
+    if (!strip) return;
+    const current = quiz.done ? quiz.total : quiz.index + 1;
+    strip.innerHTML =
+      '<span class="pill">' +
+        (quiz.done ? '已看完 <b>' + quiz.total + '</b> / ' + quiz.total + ' 题' : '第 <b>' + current + '</b> / ' + quiz.total + ' 题') +
+      '</span>' +
+      '<span class="pill">共 <b>' + quiz.total + '</b> 题</span>' +
+      '<span class="pill">不记录进度</span>';
+  }
+
+  function renderReciteQuestion() {
+    if (!quiz || !quiz.recite || !stageEl) return;
+    if (quiz.done) {
+      renderReciteComplete();
+      return;
+    }
+    const item = quiz.items[quiz.index];
+    if (!item) {
+      quiz.done = true;
+      renderReciteComplete();
+      return;
+    }
+
+    const parsed = parseChoiceOptions(item.q, false);
+    const correctLetter = parsed ? correctDisplayLetter(parsed, item.q) : '';
+    const answer = parsed ? formatChoiceAnswer(parsed, item.q) : formatAnswer(item.q.answer);
+    const explanation = (item.q.explanation && item.q.explanation.trim())
+      ? item.q.explanation.trim()
+      : '正确答案是：' + answer;
+
+    const meta =
+      '<div class="q-meta">' +
+        '<span class="badge badge-type">' + esc(item.q.type || '其他') + '</span>' +
+        '<span class="badge">' + esc(item.subjectName) + '</span>' +
+        '<span class="badge">' + esc(item.chapterName) + '</span>' +
+        '<span class="badge badge-recite">背题模式</span>' +
+        starButton(item.q.id) +
+      '</div>';
+
+    let body;
+    if (parsed) {
+      body =
+        '<p class="q-text">' + esc(parsed.stem) + '</p>' +
+        optionListHtml(parsed.options, '', correctLetter, true) +
+        '<p class="hint">绿色高亮为正确答案；背题模式不记录作答。</p>';
+    } else {
+      body = '<p class="q-text">' + esc(item.q.question) + '</p>';
+    }
+
+    stageEl.innerHTML =
+      '<article class="card q-card is-recite">' +
+        meta +
+        body +
+        '<div class="feedback is-correct recite-feedback">' +
+          '<p class="feedback-line"><span>正确答案</span>' + esc(answer) + '</p>' +
+          '<p class="feedback-line"><span>解析</span>' + esc(explanation) + '</p>' +
+          '<p class="next-review">背题模式只浏览，不写入学习进度。</p>' +
+        '</div>' +
+      '</article>';
+  }
+
+  function renderReciteComplete() {
+    if (!quiz || !quiz.recite || !stageEl) return;
+    stageEl.innerHTML =
+      '<article class="card done-card">' +
+        '<p class="eyebrow">背题完成</p>' +
+        '<h2>' + esc(quiz.title) + '</h2>' +
+        '<p class="muted" style="margin-top:8px">共 ' + quiz.total + ' 题，已全部看过一遍；' +
+          '背题模式没有写入任何学习记录。</p>' +
+        '<div class="btn-row">' +
+          '<button class="btn btn-primary" data-action="recite-restart" type="button">再看一遍</button>' +
+          '<a class="btn btn-ghost" href="' + quiz.backHref + '">返回上一级</a>' +
+          '<a class="btn btn-ghost" href="#/">返回目录</a>' +
+        '</div>' +
+      '</article>';
+    updateReciteProgress();
+    updateDock();
+  }
+
+  function reciteNext() {
+    if (!quiz || !quiz.recite || quiz.done) return;
+    if (quiz.index < quiz.total - 1) {
+      quiz.index += 1;
+      renderReciteQuestion();
+    } else {
+      quiz.done = true;
+      renderReciteComplete();
+    }
+    updateReciteProgress();
+    updateDock();
+    window.scrollTo(0, 0);
+  }
+
+  function recitePrev() {
+    if (!quiz || !quiz.recite) return;
+    if (quiz.done) {
+      quiz.done = false;
+      quiz.index = quiz.total - 1;
+    } else if (quiz.index > 0) {
+      quiz.index -= 1;
+    } else {
+      return;
+    }
+    renderReciteQuestion();
+    updateReciteProgress();
+    updateDock();
+    window.scrollTo(0, 0);
+  }
+
+  function reciteRestart() {
+    if (!quiz || !quiz.recite) return;
+    quiz.index = 0;
+    quiz.done = false;
+    renderReciteQuestion();
+    updateReciteProgress();
+    updateDock();
+    window.scrollTo(0, 0);
   }
 
   function renderQuestion() {
@@ -1831,6 +2057,23 @@
   function updateDock() {
     if (!quiz) {
       hideDock();
+      return;
+    }
+    if (quiz.recite) {
+      if (quiz.done) {
+        hideDock();
+        return;
+      }
+      const atFirst = quiz.index <= 0;
+      const atLast = quiz.index >= quiz.total - 1;
+      dockEl.innerHTML =
+        '<div class="dock-inner">' +
+          '<button class="btn btn-ghost" data-action="recite-prev" type="button"' + (atFirst ? ' disabled' : '') + '>上一题</button>' +
+          '<button class="btn btn-primary" data-action="recite-next" type="button">' + (atLast ? '完成浏览' : '下一题') + '</button>' +
+          '<a class="btn btn-ghost" href="#/">目录</a>' +
+        '</div>';
+      dockEl.hidden = false;
+      document.body.classList.add('has-dock');
       return;
     }
     const nextLabel = quiz.pending.length ? '下一题' : '查看统计';
@@ -2499,6 +2742,14 @@
       route();
       return;
     }
+    if (action === 'toggle-recite') {
+      const next = !reciteEnabled();
+      if (setReciteEnabled(next)) {
+        showToast(next ? '背题模式已开启' : '背题模式已关闭');
+        route();
+      }
+      return;
+    }
     if (action === 'fav') {
       const id = actionEl.getAttribute('data-id') || '';
       const result = toggleBookmark(id);
@@ -2535,6 +2786,12 @@
       return;
     }
     if (!quiz) return;
+    if (quiz.recite) {
+      if (action === 'recite-next') reciteNext();
+      else if (action === 'recite-prev') recitePrev();
+      else if (action === 'recite-restart') reciteRestart();
+      return;
+    }
     if (action === 'pick') pickOption(actionEl.getAttribute('data-letter') || '');
     else if (action === 'submit') submitAnswer();
     else if (action === 'next') nextQuestion();
@@ -2543,8 +2800,31 @@
   }
 
   function onKeydown(event) {
-    if (!quiz || quiz.judged) return;
+    if (!quiz) return;
     const node = event.target;
+
+    if (quiz.recite) {
+      if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key === 'ArrowLeft' || event.key === 'PageUp') {
+        event.preventDefault();
+        recitePrev();
+        return;
+      }
+      if (event.key === 'ArrowRight' || event.key === 'PageDown') {
+        event.preventDefault();
+        reciteNext();
+        return;
+      }
+      if (event.key === 'Enter') {
+        // 焦点在按钮/链接上时交给浏览器点击，避免一次回车翻两题
+        if (node && node.closest && node.closest('a, button, input, textarea, select')) return;
+        event.preventDefault();
+        reciteNext();
+      }
+      return;
+    }
+
+    if (quiz.judged) return;
 
     if (node && node.id === 'answer-input') {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
@@ -2583,6 +2863,9 @@
   function onStorage(event) {
     if (event.key === STORAGE_KEY || event.key === null) {
       state = loadState();
+    }
+    if (event.key === RECITE_KEY) {
+      route();
     }
   }
 
